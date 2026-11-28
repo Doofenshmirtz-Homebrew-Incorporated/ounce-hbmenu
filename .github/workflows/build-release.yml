@@ -55,15 +55,18 @@ jobs:
         run: |
           if [[ "${GITHUB_REF}" == refs/tags/* ]]; then
             version="${GITHUB_REF_NAME}"
+            archive="ounce-hbmenu-${version}.zip"
           else
             version="${GITHUB_SHA}"
+            archive="ounce-hbmenu.zip"
           fi
           mkdir -p dist
           cp out/hbmenu.nro dist/hbmenu.nro
-          (cd out && zip -q -r -X "../dist/ounce-hbmenu-${version}.zip" hbmenu.nro)
-          (cd dist && sha256sum "ounce-hbmenu-${version}.zip" hbmenu.nro > SHA256SUMS.txt)
+          (cd out && zip -q -r -X "../dist/${archive}" hbmenu.nro)
+          (cd dist && sha256sum "$archive" hbmenu.nro > SHA256SUMS.txt)
           cat dist/SHA256SUMS.txt
           echo "VERSION=${version}" >> "$GITHUB_ENV"
+          echo "ARCHIVE=${archive}" >> "$GITHUB_ENV"
 
       - name: Upload artifacts
         uses: actions/upload-artifact@v4
@@ -80,12 +83,12 @@ jobs:
             gh release create "${GITHUB_REF_NAME}" \
               --title "ounce-hbmenu ${GITHUB_REF_NAME}" \
               --generate-notes \
-              "dist/ounce-hbmenu-${VERSION}.zip" \
+              "dist/${ARCHIVE}" \
               dist/hbmenu.nro \
               dist/SHA256SUMS.txt
           else
             tag="build-${GITHUB_SHA}"
-            zip="dist/ounce-hbmenu-${VERSION}.zip"
+            zip="dist/${ARCHIVE}"
             if gh release view "$tag" >/dev/null 2>&1; then
               gh release upload "$tag" --clobber \
                 "$zip" dist/hbmenu.nro dist/SHA256SUMS.txt
