@@ -71,6 +71,43 @@ int main(int argc, char **argv)
         }
     }
 
+    /* Fast-path HOME Forwarder handoff: if /kaihen/home/<own_program_id>.txt exists,
+       chain-load nup-loader.nro directly with that game path as argv[1]. */
+    if (envHasNextLoad()) {
+        u64 own_tid = 0;
+        if (R_SUCCEEDED(svcGetInfo(&own_tid, InfoType_ProgramId, CUR_PROCESS_HANDLE, 0)) && own_tid) {
+            char hpath[96];
+            snprintf(hpath, sizeof(hpath), "sdmc:/kaihen/home/%016llx.txt", (unsigned long long)own_tid);
+            if (fileExists(hpath)) {
+                char target[0x300] = {0};
+                FILE *hf = fopen(hpath, "rb");
+                if (hf) {
+                    size_t n = fread(target, 1, sizeof(target) - 1, hf);
+                    fclose(hf);
+                    while (n > 0 && (target[n - 1] == '\n' || target[n - 1] == '\r' || target[n - 1] == ' '))
+                        target[--n] = '\0';
+                }
+                if (target[0]) {
+                    static const char* const loaders[] = {
+                        "sdmc:/switch/nup-loader/nup-loader.nro",
+                        "sdmc:/switch/nup-loader.nro",
+                        "sdmc:/kaihen/programs/nup-loader.nro",
+                        "sdmc:/nup-loader.nro",
+                    };
+                    for (size_t i = 0; i < sizeof(loaders) / sizeof(loaders[0]); i++) {
+                        if (fileExists(loaders[i])) {
+                            char arg[0x400];
+                            snprintf(arg, sizeof(arg), "\"%s\" \"%s\"", loaders[i], target);
+                            if (R_SUCCEEDED(envSetNextLoad(loaders[i], arg)))
+                                return 0;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     bool error_screen=0;
     Result lastret=0;
     Result rc=0;
