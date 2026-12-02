@@ -13,6 +13,7 @@
 #include <libconfig.h>
 #include "switch2_ui.h"
 #include "switch2_sfx.h"
+#include "avatar_tool.h"
 #include "plugin_settings.h"
 #include "sfx_pack.h"
 #include "render.h"
@@ -184,7 +185,7 @@ static int s_top_idx = 0;
 static bool s_favorites_only = false;
 static bool s_exit_requested = false;
 
-enum { SETTINGS_TAB_GENERAL = 0, SETTINGS_TAB_PLUGINS = 1, SETTINGS_TAB_THEMES = 2 };
+enum { SETTINGS_TAB_GENERAL = 0, SETTINGS_TAB_PLUGINS = 1, SETTINGS_TAB_THEMES = 2, SETTINGS_TAB_AVATAR = 3 };
 static int s_settings_tab = SETTINGS_TAB_GENERAL;
 static int s_plugin_view = 0; /* 0 = plugin list, 1 = one plugin's options, 2 = game mod packs */
 static int s_plugin_sel = 0;
@@ -199,6 +200,88 @@ static char s_theme_names[MAX_THEMES][96];
 static int s_theme_count = 0;
 static int s_theme_sel = 0;
 static char s_theme_status[160] = "";
+static AvatarFileEntry s_avatar_files[AVATAR_MAX_FILES];
+static int s_avatar_file_count = 0;
+static int s_avatar_file_sel = 0;
+static AvatarUserEntry s_avatar_users[AVATAR_MAX_USERS];
+static int s_avatar_user_count = 0;
+static int s_avatar_user_sel = 0;
+static int s_avatar_step = 0; /* 0 = pick JPEG in sdmc:/avatars, 1 = pick profile */
+static bool s_avatars_loaded = false;
+static char s_avatar_status[160] = "";
+static uint8_t *s_avatar_preview_rgb = NULL;
+static int s_avatar_preview_idx = -1;
+static bool s_avatar_preview_ok = false;
+static int s_avatar_src_w = 0;
+static int s_avatar_src_h = 0;
+static char s_avatar_preview_err[128] = "";
+static uint8_t *s_ps4_user_avatar_rgb = NULL;
+static bool s_ps4_user_avatar_ok = false;
+static bool s_ps4_user_avatar_tried = false;
+
+static void ensurePs4UserAvatar(void) {
+    if (s_ps4_user_avatar_tried)
+        return;
+    s_ps4_user_avatar_tried = true;
+    if (!s_ps4_user_avatar_rgb)
+        s_ps4_user_avatar_rgb = (uint8_t *)malloc(AVATAR_RGB_BYTES);
+    if (s_ps4_user_avatar_rgb)
+        s_ps4_user_avatar_ok = avatarToolLoadActiveProfileIcon(s_ps4_user_avatar_rgb);
+}
+
+static void setPs4UserAvatarFromPreview(void) {
+    if (!s_avatar_preview_ok || !s_avatar_preview_rgb)
+        return;
+    if (!s_ps4_user_avatar_rgb) {
+        s_ps4_user_avatar_rgb = (uint8_t *)malloc(AVATAR_RGB_BYTES);
+        if (!s_ps4_user_avatar_rgb)
+            return;
+    } else {
+        renderForgetImage(s_ps4_user_avatar_rgb);
+    }
+    memcpy(s_ps4_user_avatar_rgb, s_avatar_preview_rgb, AVATAR_RGB_BYTES);
+    s_ps4_user_avatar_ok = true;
+    s_ps4_user_avatar_tried = true;
+}
+
+static void refreshAvatarFiles(void) {
+    s_avatar_file_count = avatarToolScanFiles(s_avatar_files, AVATAR_MAX_FILES);
+    s_avatars_loaded = true;
+    s_avatar_preview_idx = -1;
+    s_avatar_preview_ok = false;
+    s_avatar_preview_err[0] = '\0';
+    if (s_avatar_file_sel >= s_avatar_file_count)
+        s_avatar_file_sel = s_avatar_file_count > 0 ? s_avatar_file_count - 1 : 0;
+}
+
+static void ensureAvatarPreview(void) {
+    if (s_avatar_file_count <= 0 || s_avatar_file_sel < 0 || s_avatar_file_sel >= s_avatar_file_count) {
+        s_avatar_preview_idx = -1;
+        s_avatar_preview_ok = false;
+        return;
+    }
+    if (s_avatar_preview_idx == s_avatar_file_sel)
+        return;
+    if (!s_avatar_preview_rgb) {
+        s_avatar_preview_rgb = (uint8_t *)malloc(AVATAR_RGB_BYTES);
+        if (!s_avatar_preview_rgb) {
+            s_avatar_preview_ok = false;
+            snprintf(s_avatar_preview_err, sizeof(s_avatar_preview_err), "Out of memory");
+            s_avatar_preview_idx = s_avatar_file_sel;
+            return;
+        }
+    } else {
+        renderForgetImage(s_avatar_preview_rgb);
+    }
+    s_avatar_src_w = 0;
+    s_avatar_src_h = 0;
+    s_avatar_preview_err[0] = '\0';
+    s_avatar_preview_ok = avatarToolDecodePreview(
+        s_avatar_files[s_avatar_file_sel].path,
+        s_avatar_preview_rgb, &s_avatar_src_w, &s_avatar_src_h,
+        s_avatar_preview_err, sizeof(s_avatar_preview_err));
+    s_avatar_preview_idx = s_avatar_file_sel;
+}
 static u64 s_held_buttons = 0;
 
 void switch2SetHeldButtons(u64 held) {
@@ -2493,9 +2576,16 @@ static void drawPS4BottomBar(const char *enter_label, const char *back_label) {
     DrawText(interuiregular18, (uint32_t)name_x,
              (uint32_t)(cy + fontBaselineOffset(interuiregular18)),
              MakeColor(255, 255, 255, 255), name);
-    renderImageScaledF(g_ps4_avatar28, g_ps4_avatar28_W, g_ps4_avatar28_H,
-                       name_x - 38.0f, cy - 14.0f, 28.0f, 28.0f,
-                       RenderImageFormat_Rgba32, 0xffffffffu);
+    ensurePs4UserAvatar();
+    if (s_ps4_user_avatar_ok && s_ps4_user_avatar_rgb) {
+        renderImageScaledF(s_ps4_user_avatar_rgb, AVATAR_TARGET_SIZE, AVATAR_TARGET_SIZE,
+                           name_x - 38.0f, cy - 14.0f, 28.0f, 28.0f,
+                           RenderImageFormat_Rgb24Rounded, 0xffffffffu);
+    } else {
+        renderImageScaledF(g_ps4_avatar28, g_ps4_avatar28_W, g_ps4_avatar28_H,
+                           name_x - 38.0f, cy - 14.0f, 28.0f, 28.0f,
+                           RenderImageFormat_Rgba32, 0xffffffffu);
+    }
 }
 
 static void drawPS4StatusBar(void) {
@@ -9391,8 +9481,8 @@ static void drawSettingsView(void) {
     if (ps4) {
         DrawText(interuimedium30, 72, 64, MakeColor(255, 255, 255, 255), "Settings");
         drawPS4RowDivider(72.0f, 104.0f, SCREEN_W - 144.0f);
-        static const char *kTabs[] = { "General", "Plugins", "Themes" };
-        for (int tab = 0; tab < 3; tab++) {
+        static const char *kTabs[] = { "General", "Plugins", "Themes", "Avatar" };
+        for (int tab = 0; tab < 4; tab++) {
             const float tx = 290.0f + (float)tab * 150.0f;
             const bool active = (s_settings_tab == tab);
             DrawText(interuimedium20, (uint32_t)tx, 136,
@@ -9431,9 +9521,9 @@ static void drawSettingsView(void) {
         renderRectF(344.0f, 114.0f, 1.0f, 514.0f, sep_col);
 
         /* Left sidebar sections */
-        static const char *kTabs[] = { "General", "Plugins", "Themes" };
+        static const char *kTabs[] = { "General", "Plugins", "Themes", "Avatar" };
         uint32_t cat_bg = dark ? makeRGBA(40, 42, 48, 255) : makeRGBA(246, 248, 252, 255);
-        for (int tab = 0; tab < 3; tab++) {
+        for (int tab = 0; tab < 4; tab++) {
             const float cat_y = 126.0f + (float)tab * 70.0f;
             const bool active = (s_settings_tab == tab);
             if (active) {
@@ -9455,7 +9545,135 @@ static void drawSettingsView(void) {
     float y_off = transSlideOffset();
 
     /* Right settings list */
-    if (s_settings_tab == SETTINGS_TAB_THEMES) {
+    if (s_settings_tab == SETTINGS_TAB_AVATAR) {
+        if (!s_avatars_loaded)
+            refreshAvatarFiles();
+        ensureAvatarPreview();
+        const float list_w = SETTINGS_LIST_W - 236.0f;
+        const int name_max_w = (int)list_w - 150;
+        if (s_avatar_step == 0) {
+            if (s_avatar_file_count == 0) {
+                DrawText(interuiregular18, (uint32_t)(SETTINGS_LIST_X + 28.0f),
+                         SETTINGS_LIST_Y + 24.0f, muted,
+                         "No .jpg files in sdmc:/avatars.");
+                DrawText(interuiregular14, (uint32_t)(SETTINGS_LIST_X + 28.0f),
+                         SETTINGS_LIST_Y + 56.0f, muted,
+                         "Place any JPEG in sdmc:/avatars (auto-cropped & scaled to 256x256).");
+            } else {
+                const int max_rows = 8;
+                int start = s_avatar_file_sel >= max_rows ? (s_avatar_file_sel - max_rows + 1) : 0;
+                for (int r = 0; r < max_rows && (start + r) < s_avatar_file_count; r++) {
+                    const int i = start + r;
+                    const float ry = SETTINGS_LIST_Y + (float)r * SETTINGS_ROW_H + y_off;
+                    const float rcy = ry + SETTINGS_ROW_H * 0.5f;
+                    const bool focused = (i == s_avatar_file_sel);
+                    drawPS4RowDivider(SETTINGS_LIST_X, ry + SETTINGS_ROW_H, list_w);
+                    if (ps4) {
+                        if (focused)
+                            drawPS4ListOutline(SETTINGS_LIST_X, ry + 2.0f, list_w, SETTINGS_ROW_H - 4.0f);
+                    } else if (focused) {
+                        uint32_t row_bg = dark ? makeRGBA(42, 44, 52, 255) : makeRGBA(255, 255, 255, 255);
+                        renderRoundedRectF(SETTINGS_LIST_X, ry + 4.0f, list_w,
+                                           SETTINGS_ROW_H - 8.0f, 12.0f, row_bg);
+                    }
+                    DrawTextTruncate(interuiregular18, (uint32_t)(SETTINGS_LIST_X + 24.0f),
+                                     (uint32_t)(rcy + fontBaselineOffset(interuiregular18)),
+                                     focused ? txt : makeColorMuted(txt, dark ? 220 : 210),
+                                     s_avatar_files[i].name, name_max_w, "...");
+                    if (focused) {
+                        uint32_t vw = 0, vh = 0;
+                        GetTextDimensions(interuiregular18, "Select", &vw, &vh);
+                        DrawText(interuiregular18,
+                                 (uint32_t)(SETTINGS_LIST_X + list_w - 22.0f - (float)vw),
+                                 (uint32_t)(rcy + fontBaselineOffset(interuiregular18)),
+                                 accent, "Select");
+                    }
+                }
+            }
+        } else {
+            char header[320];
+            snprintf(header, sizeof(header), "Apply %s to profile:",
+                     (s_avatar_file_sel >= 0 && s_avatar_file_sel < s_avatar_file_count)
+                         ? s_avatar_files[s_avatar_file_sel].name : "");
+            DrawTextTruncate(interuiregular14, (uint32_t)(SETTINGS_LIST_X + 24.0f),
+                             (uint32_t)(SETTINGS_LIST_Y - 12.0f), muted,
+                             header, (int)list_w - 64, "...");
+            for (int i = 0; i < s_avatar_user_count && i < 8; i++) {
+                const float ry = SETTINGS_LIST_Y + (float)i * SETTINGS_ROW_H + y_off;
+                const float rcy = ry + SETTINGS_ROW_H * 0.5f;
+                const bool focused = (i == s_avatar_user_sel);
+                drawPS4RowDivider(SETTINGS_LIST_X, ry + SETTINGS_ROW_H, list_w);
+                if (ps4) {
+                    if (focused)
+                        drawPS4ListOutline(SETTINGS_LIST_X, ry + 2.0f, list_w, SETTINGS_ROW_H - 4.0f);
+                } else if (focused) {
+                    uint32_t row_bg = dark ? makeRGBA(42, 44, 52, 255) : makeRGBA(255, 255, 255, 255);
+                    renderRoundedRectF(SETTINGS_LIST_X, ry + 4.0f, list_w,
+                                       SETTINGS_ROW_H - 8.0f, 12.0f, row_bg);
+                }
+                DrawTextTruncate(interuiregular18, (uint32_t)(SETTINGS_LIST_X + 24.0f),
+                                 (uint32_t)(rcy + fontBaselineOffset(interuiregular18)),
+                                 focused ? txt : makeColorMuted(txt, dark ? 220 : 210),
+                                 s_avatar_users[i].nickname, name_max_w, "...");
+                if (focused) {
+                    uint32_t vw = 0, vh = 0;
+                    GetTextDimensions(interuiregular18, "Apply", &vw, &vh);
+                    DrawText(interuiregular18,
+                             (uint32_t)(SETTINGS_LIST_X + list_w - 22.0f - (float)vw),
+                             (uint32_t)(rcy + fontBaselineOffset(interuiregular18)),
+                             accent, "Apply");
+                }
+            }
+        }
+
+        /* Live 256x256 cropped/scaled preview card on the right */
+        if (s_avatar_file_count > 0) {
+            const float px = SETTINGS_LIST_X + list_w + 24.0f;
+            const float py = SETTINGS_LIST_Y + 8.0f + y_off;
+            const float card_w = 212.0f;
+            const float card_h = 266.0f;
+            const uint32_t card_bg = ps4
+                ? makeRGBA(255, 255, 255, 22)
+                : (dark ? makeRGBA(42, 44, 52, 255) : makeRGBA(255, 255, 255, 255));
+            renderRoundedRectF(px, py, card_w, card_h, 14.0f, card_bg);
+            if (s_avatar_preview_ok && s_avatar_preview_rgb) {
+                renderImageScaledF(s_avatar_preview_rgb, AVATAR_TARGET_SIZE, AVATAR_TARGET_SIZE,
+                                   px + 10.0f, py + 10.0f, 192.0f, 192.0f,
+                                   RenderImageFormat_Rgb24Rounded, 0xFFFFFFFFu);
+                const int text_max_w = (int)card_w - 56;
+                char dim[64];
+                if (s_avatar_src_w == AVATAR_TARGET_SIZE && s_avatar_src_h == AVATAR_TARGET_SIZE)
+                    snprintf(dim, sizeof(dim), "256x256");
+                else
+                    snprintf(dim, sizeof(dim), "%dx%d -> 256", s_avatar_src_w, s_avatar_src_h);
+                DrawTextTruncate(interuiregular14, (uint32_t)(px + 12.0f),
+                                 (uint32_t)(py + 224.0f), txt, dim, text_max_w, "...");
+                const char *note = (s_avatar_src_w != s_avatar_src_h)
+                    ? "Auto-crop & scale"
+                    : ((s_avatar_src_w != AVATAR_TARGET_SIZE) ? "Auto-scale" : "Ready");
+                DrawTextTruncate(interuiregular14, (uint32_t)(px + 12.0f),
+                                 (uint32_t)(py + 246.0f), muted, note, text_max_w, "...");
+            } else {
+                DrawTextTruncate(interuiregular14, (uint32_t)(px + 12.0f),
+                                 (uint32_t)(py + 106.0f), muted,
+                                 s_avatar_preview_err[0] ? s_avatar_preview_err : "No preview",
+                                 (int)card_w - 56, "...");
+            }
+        }
+
+        const float status_y = ps4 ? 564.0f : 592.0f;
+        const float warn_y   = ps4 ? 592.0f : 620.0f;
+        if (s_avatar_status[0])
+            DrawTextTruncate(interuiregular14, (uint32_t)SETTINGS_LIST_X,
+                             (uint32_t)status_y,
+                             ps4 ? MakeColor(255, 255, 255, 210) : accent, s_avatar_status,
+                             (int)SETTINGS_LIST_W - 40, "...");
+        DrawTextTruncate(interuiregular14, (uint32_t)SETTINGS_LIST_X,
+                         (uint32_t)warn_y,
+                         MakeColor(255, 110, 96, 255),
+                         "Warning: Using a custom avatar can get your console banned if you go online.",
+                         (int)SETTINGS_LIST_W - 40, "...");
+    } else if (s_settings_tab == SETTINGS_TAB_THEMES) {
         if (!s_themes_loaded)
             scanThemes();
         if (ps4 && sfxPackInstalled()) {
@@ -9739,8 +9957,12 @@ static void drawSettingsView(void) {
     }
 
     if (ps4) {
-        drawPS4BottomBar(s_settings_tab == SETTINGS_TAB_PLUGINS && s_plugin_view == 0
-                             ? "Open" : "Change", "Back");
+        const char *a_label = "Change";
+        if (s_settings_tab == SETTINGS_TAB_PLUGINS && s_plugin_view == 0)
+            a_label = "Open";
+        else if (s_settings_tab == SETTINGS_TAB_AVATAR)
+            a_label = s_avatar_step == 0 ? "Select" : "Apply";
+        drawPS4BottomBar(a_label, "Back");
         return;
     }
 
@@ -9760,10 +9982,16 @@ static void drawSettingsView(void) {
     } while (0)
 
     DrawText(interuiregular18, 56, y_txt, muted, "L/R  Section");
-    DRAW_SET_PROMPT(themeCurrent.buttonAText,
-                    s_settings_tab == SETTINGS_TAB_PLUGINS && s_plugin_view == 0
-                        ? "Open" : "Change");
-    if (s_settings_tab == SETTINGS_TAB_PLUGINS)
+    {
+        const char *a_label = "Change";
+        if (s_settings_tab == SETTINGS_TAB_PLUGINS && s_plugin_view == 0)
+            a_label = "Open";
+        else if (s_settings_tab == SETTINGS_TAB_AVATAR)
+            a_label = s_avatar_step == 0 ? "Select" : "Apply";
+        DRAW_SET_PROMPT(themeCurrent.buttonAText, a_label);
+    }
+    if (s_settings_tab == SETTINGS_TAB_PLUGINS ||
+        (s_settings_tab == SETTINGS_TAB_AVATAR && s_avatar_step == 0))
         DRAW_SET_PROMPT(themeCurrent.buttonYText, "Refresh");
     DRAW_SET_PROMPT(themeCurrent.buttonBText, "Back");
     #undef DRAW_SET_PROMPT
@@ -10141,22 +10369,32 @@ bool switch2MenuUpdate(u64 down) {
             return false;
         }
         if (down & (HidNpadButton_L | HidNpadButton_R)) {
-            const int step = (down & HidNpadButton_R) ? 1 : 2;
-            s_settings_tab = (s_settings_tab + step) % 3;
+            const int step = (down & HidNpadButton_R) ? 1 : 3;
+            s_settings_tab = (s_settings_tab + step) % 4;
             s_plugin_view = 0;
             s_plugin_sel = 0;
             s_plugin_option_sel = 0;
+            s_avatar_step = 0;
             if (s_settings_tab == SETTINGS_TAB_PLUGINS)
                 refreshPluginSettings();
             if (s_settings_tab == SETTINGS_TAB_THEMES) {
                 s_theme_sel = 0;
                 scanThemes();
             }
+            if (s_settings_tab == SETTINGS_TAB_AVATAR) {
+                s_avatar_file_sel = 0;
+                s_avatar_status[0] = '\0';
+                refreshAvatarFiles();
+            }
             switch2SfxPlay(S2Sfx_Move);
             return false;
         }
         if (down & HidNpadButton_B) {
             switch2SfxPlay(S2Sfx_Back); /* cancel.wav on every menu exit */
+            if (s_settings_tab == SETTINGS_TAB_AVATAR && s_avatar_step == 1) {
+                s_avatar_step = 0;
+                return false;
+            }
             if (s_settings_tab == SETTINGS_TAB_PLUGINS && s_plugin_view == 2) {
                 s_plugin_view = 1;
                 return false;
@@ -10179,6 +10417,57 @@ bool switch2MenuUpdate(u64 down) {
                 menuScan(s_settings_return_dir[0] ? s_settings_return_dir : menuGetRootPath());
                 s_folders_dirty = false;
                 syncSelectionFromMenu(menuGetCurrent());
+            }
+            return false;
+        }
+
+        if (s_settings_tab == SETTINGS_TAB_AVATAR) {
+            if (s_avatar_step == 0) {
+                if (down & HidNpadButton_Y) {
+                    refreshAvatarFiles();
+                    snprintf(s_avatar_status, sizeof(s_avatar_status), "Refreshed %s (%d file%s)",
+                             AVATAR_DIR_PATH, s_avatar_file_count, s_avatar_file_count == 1 ? "" : "s");
+                    switch2SfxPlay(S2Sfx_Confirm);
+                } else if (down & HidNpadButton_AnyUp) {
+                    if (s_avatar_file_sel > 0) { s_avatar_file_sel--; switch2SfxPlay(S2Sfx_Move); }
+                } else if (down & HidNpadButton_AnyDown) {
+                    if (s_avatar_file_sel + 1 < s_avatar_file_count) { s_avatar_file_sel++; switch2SfxPlay(S2Sfx_Move); }
+                } else if ((down & HidNpadButton_A) && s_avatar_file_count > 0) {
+                    ensureAvatarPreview();
+                    if (!s_avatar_preview_ok) {
+                        snprintf(s_avatar_status, sizeof(s_avatar_status), "%s",
+                                 s_avatar_preview_err[0] ? s_avatar_preview_err : "Invalid JPEG");
+                        switch2SfxPlay(S2Sfx_Back);
+                    } else {
+                        char err[160] = "";
+                        const int n = avatarToolListUsers(s_avatar_users, AVATAR_MAX_USERS, err, sizeof(err));
+                        if (n <= 0) {
+                            snprintf(s_avatar_status, sizeof(s_avatar_status), "%s",
+                                     err[0] ? err : "No user profiles found");
+                            switch2SfxPlay(S2Sfx_Back);
+                        } else {
+                            s_avatar_user_count = n;
+                            s_avatar_user_sel = 0;
+                            s_avatar_step = 1;
+                            s_avatar_status[0] = '\0';
+                            switch2SfxPlay(S2Sfx_Confirm);
+                        }
+                    }
+                }
+            } else {
+                if (down & HidNpadButton_AnyUp) {
+                    if (s_avatar_user_sel > 0) { s_avatar_user_sel--; switch2SfxPlay(S2Sfx_Move); }
+                } else if (down & HidNpadButton_AnyDown) {
+                    if (s_avatar_user_sel + 1 < s_avatar_user_count) { s_avatar_user_sel++; switch2SfxPlay(S2Sfx_Move); }
+                } else if ((down & HidNpadButton_A) && s_avatar_user_count > 0) {
+                    const bool ok = avatarToolApply(s_avatar_files[s_avatar_file_sel].path,
+                                                    &s_avatar_users[s_avatar_user_sel],
+                                                    s_avatar_status, sizeof(s_avatar_status));
+                    if (ok)
+                        setPs4UserAvatarFromPreview();
+                    s_avatar_step = 0;
+                    switch2SfxPlay(ok ? S2Sfx_Notification : S2Sfx_Back);
+                }
             }
             return false;
         }
@@ -10588,6 +10877,13 @@ void switch2HandlePointer(int x, int y, bool left_click, bool right_click,
                 s_settings_tab = SETTINGS_TAB_THEMES;
                 s_theme_sel = 0;
                 scanThemes();
+            } else if (s_cfg.ui_style == 1 && y >= 120 && y <= 170 &&
+                       x > 680 && x <= 830) {
+                s_settings_tab = SETTINGS_TAB_AVATAR;
+                s_avatar_step = 0;
+                s_avatar_file_sel = 0;
+                s_avatar_status[0] = '\0';
+                refreshAvatarFiles();
             } else if (s_cfg.ui_style != 1 && x >= 56 && x <= 316 && y >= 126 && y <= 182) {
                 s_settings_tab = SETTINGS_TAB_GENERAL;
                 s_plugin_view = 0;
@@ -10599,6 +10895,12 @@ void switch2HandlePointer(int x, int y, bool left_click, bool right_click,
                 s_settings_tab = SETTINGS_TAB_THEMES;
                 s_theme_sel = 0;
                 scanThemes();
+            } else if (s_cfg.ui_style != 1 && x >= 56 && x <= 316 && y >= 336 && y <= 392) {
+                s_settings_tab = SETTINGS_TAB_AVATAR;
+                s_avatar_step = 0;
+                s_avatar_file_sel = 0;
+                s_avatar_status[0] = '\0';
+                refreshAvatarFiles();
             } else if (x >= (int)SETTINGS_LIST_X &&
                        x <= (int)(SETTINGS_LIST_X + SETTINGS_LIST_W)) {
                 if (s_settings_tab == SETTINGS_TAB_GENERAL) {
@@ -10779,6 +11081,14 @@ void switch2HandleTouch(menu_s *menu) {
                     scanThemes();
                     return;
                 }
+                if (y1 >= 120 && y1 <= 170 && x1 > 680 && x1 <= 830) {
+                    s_settings_tab = SETTINGS_TAB_AVATAR;
+                    s_avatar_step = 0;
+                    s_avatar_file_sel = 0;
+                    s_avatar_status[0] = '\0';
+                    refreshAvatarFiles();
+                    return;
+                }
             } else if (x1 >= 56 && x1 <= 316 && y1 >= 126 && y1 <= 182) {
                 s_settings_tab = SETTINGS_TAB_GENERAL;
                 s_plugin_view = 0;
@@ -10792,6 +11102,13 @@ void switch2HandleTouch(menu_s *menu) {
                 s_settings_tab = SETTINGS_TAB_THEMES;
                 s_theme_sel = 0;
                 scanThemes();
+                return;
+            } else if (x1 >= 56 && x1 <= 316 && y1 >= 336 && y1 <= 392) {
+                s_settings_tab = SETTINGS_TAB_AVATAR;
+                s_avatar_step = 0;
+                s_avatar_file_sel = 0;
+                s_avatar_status[0] = '\0';
+                refreshAvatarFiles();
                 return;
             }
             if (s_settings_tab == SETTINGS_TAB_GENERAL &&
