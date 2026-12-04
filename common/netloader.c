@@ -493,8 +493,14 @@ int loadnro(menuEntry_s *me, int sock, struct in_addr remote) {
                 }
             }
 
+            if (response == 0 && netloaded_cmdlen < 0) {
+                netloader_error("Invalid netloaded_cmdlen",0);
+                response = -1;
+            }
+
             if (response == 0 ) {
-                if ((me->args.dst+netloaded_cmdlen) >= (char*)(me->args.buf + sizeof(me->args.buf))) netloaded_cmdlen = (uintptr_t)me->args.buf + sizeof(me->args.buf)-1 - (uintptr_t)me->args.dst;
+                char* args_end = (char*)me->args.buf + sizeof(me->args.buf);
+                if ((me->args.dst+netloaded_cmdlen) >= args_end) netloaded_cmdlen = args_end-1 - me->args.dst;
 
                 len = recvall(sock,me->args.dst, netloaded_cmdlen,0);
 
@@ -502,10 +508,11 @@ int loadnro(menuEntry_s *me, int sock, struct in_addr remote) {
                     netloader_error("Error getting args",errno);
                     response = -1;
                 }
+                else me->args.dst[netloaded_cmdlen] = '\0';
             }
 
             if (response == 0 ) {
-                while(netloaded_cmdlen) {
+                while(netloaded_cmdlen > 0) {
                     size_t len = strlen(me->args.dst) + 1;
                     ad->dst += len;
                     ad->buf[0]++;
