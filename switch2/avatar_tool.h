@@ -48,8 +48,4 @@ bool avatarToolDecodePreview(const char *jpg_path, uint8_t out_rgb[AVATAR_RGB_BY
 bool avatarToolApply(const char *jpg_path, const AvatarUserEntry *user,
                      char *status, size_t status_size);
 
-/* Loads the active console user's current profile icon into `out_rgb`
- * (256x256 RGB24). Returns true on success, false if unavailable. */
-bool avatarToolLoadActiveProfileIcon(uint8_t out_rgb[AVATAR_RGB_BYTES]);
-
 #endif

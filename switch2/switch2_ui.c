@@ -83,6 +83,7 @@ typedef struct {
     int show_subtitle;  /* 0 = Off, 1 = On */
     char display_name[33]; /* 32-char limit */
     char sound_pack_url[256]; /* empty = built-in URL */
+    char avatar_path[512];    /* last applied avatar JPEG; empty = none */
     int ps4_sounds_on;        /* installed pack active (toggle in Themes) */
     int bgm_on;               /* looping background music */
 } Switch2Settings;
@@ -225,8 +226,14 @@ static void ensurePs4UserAvatar(void) {
     s_ps4_user_avatar_tried = true;
     if (!s_ps4_user_avatar_rgb)
         s_ps4_user_avatar_rgb = (uint8_t *)malloc(AVATAR_RGB_BYTES);
-    if (s_ps4_user_avatar_rgb)
-        s_ps4_user_avatar_ok = avatarToolLoadActiveProfileIcon(s_ps4_user_avatar_rgb);
+    /* Decode the last applied avatar file, never the account service: libnx's
+     * accountInitialize pops the PreselectedUser launch parameter, and a game
+     * launched later from this process then aborts in OpenPreselectedUser. */
+    if (s_ps4_user_avatar_rgb && s_cfg.avatar_path[0]) {
+        char err[64];
+        s_ps4_user_avatar_ok = avatarToolDecodePreview(s_cfg.avatar_path, s_ps4_user_avatar_rgb,
+                                                       NULL, NULL, err, sizeof(err));
+    }
 }
 
 static void setPs4UserAvatarFromPreview(void) {
@@ -403,6 +410,7 @@ static void switch2SettingsSave(void) {
     s = config_setting_add(root, "show_subtitle", CONFIG_TYPE_INT); if (s) config_setting_set_int(s, s_cfg.show_subtitle);
     s = config_setting_add(root, "display_name", CONFIG_TYPE_STRING); if (s) config_setting_set_string(s, s_cfg.display_name);
     s = config_setting_add(root, "sound_pack_url", CONFIG_TYPE_STRING); if (s) config_setting_set_string(s, s_cfg.sound_pack_url);
+    s = config_setting_add(root, "avatar_path", CONFIG_TYPE_STRING); if (s) config_setting_set_string(s, s_cfg.avatar_path);
     s = config_setting_add(root, "ps4_sounds_on", CONFIG_TYPE_INT); if (s) config_setting_set_int(s, s_cfg.ps4_sounds_on);
     s = config_setting_add(root, "bgm_on", CONFIG_TYPE_INT); if (s) config_setting_set_int(s, s_cfg.bgm_on);
 
@@ -433,6 +441,9 @@ static void switch2SettingsLoad(void) {
         const char *packurl = NULL;
         if (config_lookup_string(&cfg, "sound_pack_url", &packurl))
             snprintf(s_cfg.sound_pack_url, sizeof(s_cfg.sound_pack_url), "%.255s", packurl);
+        const char *avpath = NULL;
+        if (config_lookup_string(&cfg, "avatar_path", &avpath))
+            snprintf(s_cfg.avatar_path, sizeof(s_cfg.avatar_path), "%.511s", avpath);
         if (config_lookup_int(&cfg, "ps4_sounds_on", &v)) s_cfg.ps4_sounds_on = (v != 0) ? 1 : 0;
         if (config_lookup_int(&cfg, "bgm_on", &v)) s_cfg.bgm_on = (v != 0) ? 1 : 0;
     }
@@ -9835,9 +9846,13 @@ static void drawSettingsView(void) {
             }
         } else if (s_plugin_sel < s_plugin_settings.count) {
             const HbPluginSettings *plugin = &s_plugin_settings.plugins[s_plugin_sel];
-            for (int i = 0; i < plugin->option_count; i++) {
+            const int max_vis = 8;
+            int start = s_plugin_option_sel >= max_vis ? (s_plugin_option_sel - max_vis + 1) : 0;
+            int end = start + max_vis;
+            if (end > plugin->option_count) end = plugin->option_count;
+            for (int i = start; i < end; i++) {
                 const KaihenPluginSetting *option = &plugin->options[i];
-                float ry = SETTINGS_LIST_Y + (float)i * SETTINGS_ROW_H + y_off;
+                float ry = SETTINGS_LIST_Y + (float)(i - start) * SETTINGS_ROW_H + y_off;
                 float rcy = ry + SETTINGS_ROW_H * 0.5f;
                 bool focused = (i == s_plugin_option_sel);
                 const float label_x = SETTINGS_LIST_X + 28.0f;
@@ -10463,8 +10478,12 @@ bool switch2MenuUpdate(u64 down) {
                     const bool ok = avatarToolApply(s_avatar_files[s_avatar_file_sel].path,
                                                     &s_avatar_users[s_avatar_user_sel],
                                                     s_avatar_status, sizeof(s_avatar_status));
-                    if (ok)
+                    if (ok) {
                         setPs4UserAvatarFromPreview();
+                        snprintf(s_cfg.avatar_path, sizeof(s_cfg.avatar_path), "%s",
+                                 s_avatar_files[s_avatar_file_sel].path);
+                        switch2SettingsSave();
+                    }
                     s_avatar_step = 0;
                     switch2SfxPlay(ok ? S2Sfx_Notification : S2Sfx_Back);
                 }

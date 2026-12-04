@@ -9,7 +9,7 @@
 #include <kaihen/plugin_settings.h>
 
 #define HB_PLUGIN_MAX 16
-#define HB_PLUGIN_OPTION_MAX 9
+#define HB_PLUGIN_OPTION_MAX 16
 #define HB_PLUGIN_KEY_COPY_SAVES  "__copy_nand_saves"
 #define HB_PLUGIN_KEY_CLEAR_CACHE "__clear_romfs_cache"
 #define HB_PLUGIN_KEY_MANAGE_MODS "__manage_game_mods"
