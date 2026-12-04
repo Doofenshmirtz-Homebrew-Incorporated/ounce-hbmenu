@@ -130,7 +130,7 @@ static void menuSort(void) {
         *pp = list[i];
         pp = &(*pp)->next;
     }
-    m->lastEntry = list[nEntries-1];
+    m->lastEntry = nEntriesNoStar ? list[nEntriesNoStar-1] : listStar[nEntriesStar-1];
     *pp = NULL;
 
     free(list);
