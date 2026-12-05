@@ -142,18 +142,56 @@ static volatile bool s_mix_running = false;
 static AudioOutBuffer s_mix_bufs[2];
 static int16_t *s_mix_mem[2];
 
-/* --- Looping BGM: preloaded into RAM (no SD I/O in the mixer thread) -----
- * A ~6min track at 24kHz mono is ~18.5MB -- fine for hbmenu's heap, and it
- * removes every seek/read stall that stuttered the real-time mixer. */
-static uint64_t s_bgm_frames;      /* total frames in the file (per-channel) */
-static uint32_t s_bgm_rate = SFX_SAMPLE_RATE; /* file sample rate (may differ) */
-static uint32_t s_bgm_ch = 2;      /* file channel count (mono allowed) */
-static int16_t *s_bgm_samples;     /* s_bgm_frames * s_bgm_ch PCM16 */
-static uint64_t s_bgm_phase;       /* 16.16 fixed-point source frame position */
+/* --- Looping BGM: streamed from SD through a small ring buffer ------------
+ * The whole track is never loaded into RAM: a 1 MiB ring (~5.5s at 48kHz
+ * stereo) holds what is about to play. A low-priority refill thread reads
+ * the SD card; the real-time mixer never does, since SD stalls stutter it.
+ *
+ * Locks, always taken in this order:
+ *   s_bgm_io_lock  the file, its read position, and the ring's lifetime.
+ *                  Held by the refill thread while it reads, and by SetBgm
+ *                  and Exit while they replace or free them.
+ *   s_voice_lock   the ring window (base, count), play position and the
+ *                  playback parameters, shared with the mixer. Never held
+ *                  across SD I/O, so neither the mixer nor switch2SfxPlay
+ *                  waits on the card.
+ * The refill thread only writes ring frames past base + count, which the
+ * mixer does not read; it publishes them by raising count under the lock. */
+#define BGM_RING_FRAMES 262144u /* frames; 262144 * 2ch * 2B = 1 MiB */
+#define BGM_READ_FRAMES 4096u   /* frames per SD read (~85ms at 48kHz) */
+#define BGM_REFILL_SLEEP_NS 50000000ULL /* 50ms between refill passes */
+
+static Mutex s_bgm_io_lock;
+static Thread s_bgm_thread;
+static volatile bool s_bgm_thread_running = false;
+
+/* Under s_bgm_io_lock. */
+static FILE *s_bgm_file;
+static uint64_t s_bgm_data_offset;   /* byte offset of PCM data in file */
+static uint64_t s_bgm_file_cur;      /* next file frame to read (loops) */
+
+/* Under s_voice_lock (changed only with s_bgm_io_lock held too). */
+static uint64_t s_bgm_file_frames;   /* total frames in file */
+static uint32_t s_bgm_rate = SFX_SAMPLE_RATE;
+static uint32_t s_bgm_ch = 2;
+static int16_t *s_bgm_ring;          /* [BGM_RING_FRAMES * s_bgm_ch] */
+static uint64_t s_bgm_rb_base;       /* monotonic frame index of first valid frame */
+static uint32_t s_bgm_rb_count;      /* valid frames ahead of base */
+static uint64_t s_bgm_play_fp;       /* 16.16 fixed-point monotonic play position */
 static float s_bgm_volume = 0.5f;
 static bool s_bgm_enabled = false;
 
-static bool bgmHeaderParse(const char *path) {
+typedef struct {
+    FILE *file;
+    uint64_t data_offset;
+    uint64_t frames;
+    uint32_t rate;
+    uint32_t ch;
+    int16_t *ring;
+} BgmSource;
+
+/* Opens a PCM16 WAV and allocates its ring. Touches no shared state. */
+static bool bgmOpen(const char *path, BgmSource *out) {
     FILE *f = fopen(path, "rb");
     if (!f)
         return false;
@@ -162,6 +200,7 @@ static bool bgmHeaderParse(const char *path) {
     uint32_t rate = 0;
     unsigned ch = 0;
     uint64_t data_offset = 0;
+    uint64_t frames = 0;
     if (fread(hdr, 1, 12, f) == 12 && memcmp(hdr, "RIFF", 4) == 0 &&
         memcmp(hdr + 8, "WAVE", 4) == 0)
         ok = true;
@@ -180,11 +219,9 @@ static bool bgmHeaderParse(const char *path) {
             rate = fmt[4] | (fmt[5] << 8) | (fmt[6] << 16) | ((uint32_t)fmt[7] << 24);
             if (format != 1 || (ch != 1 && ch != 2) || rate < 22050 ||
                 rate > SFX_SAMPLE_RATE) { ok = false; break; }
-            s_bgm_rate = rate;
-            s_bgm_ch = ch;
         } else if (memcmp(chunk, "data", 4) == 0) {
             data_offset = (uint64_t)ftell(f);
-            s_bgm_frames = size / (2 * ch);
+            frames = (ch > 0) ? (size / (2 * ch)) : 0;
             break;
         } else {
             fseek(f, (long)size, SEEK_CUR);
@@ -192,32 +229,109 @@ static bool bgmHeaderParse(const char *path) {
         if (size & 1)
             fseek(f, 1, SEEK_CUR);
     }
-    if (ok && s_bgm_frames > 0 && data_offset) {
-        if (fseek(f, (long)data_offset, SEEK_SET) == 0) {
-            size_t total;
-            const uint64_t bytes = s_bgm_frames * s_bgm_ch * 2;
-            int16_t *buf = malloc(bytes);
-            if (buf) {
-                total = fread(buf, 1, (size_t)bytes, f);
-                if (total == (size_t)bytes) {
-                    free(s_bgm_samples);
-                    s_bgm_samples = buf;
-                    ok = true;
-                } else {
-                    free(buf);
-                    ok = false;
-                }
-            } else {
-                ok = false; /* out of memory: BGM simply stays off */
-            }
-        } else {
-            ok = false;
-        }
-    } else {
-        ok = false;
+    if (!ok || frames == 0 || data_offset == 0) {
+        fclose(f);
+        return false;
     }
-    fclose(f);
-    return ok;
+    int16_t *ring = malloc((size_t)BGM_RING_FRAMES * ch * sizeof(int16_t));
+    if (!ring) {
+        fclose(f);
+        return false; /* out of memory: BGM simply stays off */
+    }
+    *out = (BgmSource){f, data_offset, frames, rate, ch, ring};
+    return true;
+}
+
+/* Replaces the current track with @p src (or none when NULL), and closes
+ * and frees the old one. Caller holds s_bgm_io_lock. */
+static void bgmInstall(const BgmSource *src, float volume) {
+    mutexLock(&s_voice_lock);
+    int16_t *old_ring = s_bgm_ring;
+    s_bgm_enabled = src != NULL;
+    s_bgm_ring = src ? src->ring : NULL;
+    s_bgm_file_frames = src ? src->frames : 0;
+    s_bgm_rate = src ? src->rate : SFX_SAMPLE_RATE;
+    s_bgm_ch = src ? src->ch : 2;
+    s_bgm_rb_base = 0;
+    s_bgm_rb_count = 0;
+    s_bgm_play_fp = 0;
+    if (src)
+        s_bgm_volume = (volume > 0.0f && volume <= 1.0f) ? volume : 0.5f;
+    mutexUnlock(&s_voice_lock);
+
+    /* The mixer no longer sees the old ring, and the refill thread is kept
+     * out by s_bgm_io_lock, so both can go. */
+    free(old_ring);
+    if (s_bgm_file)
+        fclose(s_bgm_file);
+    s_bgm_file = src ? src->file : NULL;
+    s_bgm_data_offset = src ? src->data_offset : 0;
+    s_bgm_file_cur = 0;
+}
+
+/* Reads @p frames file frames at the read position into ring slot @p pos,
+ * wrapping at the ring's end. Caller holds s_bgm_io_lock only. */
+static bool bgmReadInto(uint32_t pos, uint32_t frames, uint32_t ch) {
+    const uint32_t first = frames < BGM_RING_FRAMES - pos ? frames : BGM_RING_FRAMES - pos;
+    const uint32_t parts[2][2] = {{pos, first}, {0, frames - first}};
+    uint64_t file_frame = s_bgm_file_cur;
+    for (int i = 0; i < 2; i++) {
+        if (!parts[i][1])
+            continue;
+        const size_t bytes = (size_t)parts[i][1] * ch * 2;
+        if (fseek(s_bgm_file, (long)(s_bgm_data_offset + file_frame * ch * 2), SEEK_SET) != 0 ||
+            fread(s_bgm_ring + (size_t)parts[i][0] * ch, 1, bytes, s_bgm_file) != bytes)
+            return false;
+        file_frame += parts[i][1];
+    }
+    return true;
+}
+
+/* Tops up the ring. Caller holds s_bgm_io_lock; s_voice_lock is taken only
+ * to read the window and to publish what was read. */
+static void bgmRefill(void) {
+    for (;;) {
+        mutexLock(&s_voice_lock);
+        const bool active = s_bgm_file && s_bgm_ring && s_bgm_enabled && s_bgm_file_frames;
+        /* base + count only moves here: the mixer's drops move base up and
+         * count down together, so the write position is stable, and the
+         * free space can only grow while the read runs unlocked. */
+        const uint64_t end = s_bgm_rb_base + s_bgm_rb_count;
+        const uint32_t space = BGM_RING_FRAMES - s_bgm_rb_count;
+        const uint64_t file_frames = s_bgm_file_frames;
+        const uint32_t ch = s_bgm_ch;
+        mutexUnlock(&s_voice_lock);
+        if (!active || space < BGM_READ_FRAMES)
+            return;
+
+        uint32_t want = BGM_READ_FRAMES;
+        const uint64_t file_left = file_frames - s_bgm_file_cur;
+        if (want > file_left)
+            want = (uint32_t)file_left; /* stop at the loop point */
+
+        const bool ok = bgmReadInto((uint32_t)(end % BGM_RING_FRAMES), want, ch);
+        mutexLock(&s_voice_lock);
+        if (ok)
+            s_bgm_rb_count += want;
+        else
+            s_bgm_enabled = false; /* I/O error: stop BGM rather than spinning */
+        mutexUnlock(&s_voice_lock);
+        if (!ok)
+            return;
+        s_bgm_file_cur += want;
+        if (s_bgm_file_cur >= file_frames)
+            s_bgm_file_cur = 0; /* loop */
+    }
+}
+
+static void bgmRefillThread(void *arg) {
+    (void)arg;
+    while (s_bgm_thread_running) {
+        mutexLock(&s_bgm_io_lock);
+        bgmRefill();
+        mutexUnlock(&s_bgm_io_lock);
+        svcSleepThread(BGM_REFILL_SLEEP_NS);
+    }
 }
 
 static void sfxMixChunk(int16_t *out) {
@@ -225,26 +339,33 @@ static void sfxMixChunk(int16_t *out) {
     mutexLock(&s_voice_lock);
 
     /* Looping BGM first, underneath every SFX voice. Fixed-point phase
-     * accumulation handles any file rate; interpolation wraps across the
-     * seam for a clean loop. */
-    if (s_bgm_enabled && s_bgm_samples && s_bgm_frames) {
+     * accumulation handles any file rate; the ring is an infinite looped
+     * stream so no seam wrap is needed here. */
+    if (s_bgm_enabled && s_bgm_ring && s_bgm_file_frames) {
         const uint32_t step = (uint32_t)((uint64_t)s_bgm_rate << 16) / SFX_SAMPLE_RATE;
-        const uint64_t phase_wrap = s_bgm_frames << 16;
         for (uint32_t f = 0; f < MIX_FRAMES; f++) {
-            const uint32_t i0 = (uint32_t)(s_bgm_phase >> 16);
-            const uint32_t i1 = i0 + 1 >= s_bgm_frames ? 0 : i0 + 1; /* seam wrap */
-            const float frac = (float)(s_bgm_phase & 0xffff) / 65536.0f;
-            const int16_t *a = &s_bgm_samples[(size_t)i0 * s_bgm_ch];
-            const int16_t *b = &s_bgm_samples[(size_t)i1 * s_bgm_ch];
+            const uint64_t i0 = s_bgm_play_fp >> 16;
+            const uint64_t i1 = i0 + 1;
+            if (i0 < s_bgm_rb_base || i1 >= (s_bgm_rb_base + s_bgm_rb_count))
+                break; /* underrun: leave rest silent */
+            const float frac = (float)(s_bgm_play_fp & 0xffff) / 65536.0f;
+            const int16_t *a = &s_bgm_ring[(size_t)(i0 % BGM_RING_FRAMES) * s_bgm_ch];
+            const int16_t *b = &s_bgm_ring[(size_t)(i1 % BGM_RING_FRAMES) * s_bgm_ch];
             int32_t l = (int32_t)(a[0] + (b[0] - a[0]) * frac);
             int32_t r = s_bgm_ch == 2
                 ? (int32_t)(a[1] + (b[1] - a[1]) * frac)
                 : l; /* mono: duplicate to both channels */
             out[f * 2 + 0] += (int16_t)(l * s_bgm_volume);
             out[f * 2 + 1] += (int16_t)(r * s_bgm_volume);
-            s_bgm_phase += step;
-            if (s_bgm_phase >= phase_wrap)
-                s_bgm_phase -= phase_wrap;
+            s_bgm_play_fp += step;
+        }
+        /* Drop consumed frames from ring window. */
+        const uint64_t played = s_bgm_play_fp >> 16;
+        if (played > s_bgm_rb_base) {
+            uint32_t drop = (uint32_t)(played - s_bgm_rb_base);
+            if (drop > s_bgm_rb_count) drop = s_bgm_rb_count;
+            s_bgm_rb_base += drop;
+            s_bgm_rb_count -= drop;
         }
     }
     for (int v = 0; v < SFX_SLOTS; v++) {
@@ -363,19 +484,35 @@ void switch2SfxInit(void) {
         audoutExit();
         return;
     }
+
+    /* BGM refill: below the mixer's priority (0x2C), so SD reads never
+     * delay a mix. Without it BGM stays off; SFX still work. */
+    mutexInit(&s_bgm_io_lock);
+    s_bgm_thread_running = true;
+    if (R_FAILED(threadCreate(&s_bgm_thread, bgmRefillThread, NULL, NULL, 0x4000, 0x3B, -2))) {
+        s_bgm_thread_running = false;
+    } else if (R_FAILED(threadStart(&s_bgm_thread))) {
+        s_bgm_thread_running = false;
+        threadClose(&s_bgm_thread);
+    }
 }
 
 void switch2SfxExit(void) {
     if (!s_sfx_ready)
         return;
 
+    if (s_bgm_thread_running) {
+        s_bgm_thread_running = false;
+        threadWaitForExit(&s_bgm_thread);
+        threadClose(&s_bgm_thread);
+    }
     s_mix_running = false;
     audoutFlushAudioOutBuffers(NULL); /* unblock the mixer's wait */
     threadWaitForExit(&s_mix_thread);
     threadClose(&s_mix_thread);
-    s_bgm_enabled = false;
-    free(s_bgm_samples);
-    s_bgm_samples = NULL;
+    mutexLock(&s_bgm_io_lock);
+    bgmInstall(NULL, 0.0f);
+    mutexUnlock(&s_bgm_io_lock);
     for (int i = 0; i < 2; i++) {
         free(s_mix_mem[i]);
         s_mix_mem[i] = NULL;
@@ -420,33 +557,30 @@ void switch2SfxSetSample(S2SfxId id, int16_t *samples, uint32_t frames) {
 void switch2SfxSetBgm(const char *wav_path, float volume) {
     if (!s_sfx_ready)
         return;
-    mutexLock(&s_voice_lock);
-    s_bgm_enabled = false;
-    s_bgm_frames = 0;
-    if (wav_path && bgmHeaderParse(wav_path)) {
-        /* bgmHeaderParse preloaded the whole payload into s_bgm_samples. */
-        s_bgm_phase = 0;
-        s_bgm_volume = (volume > 0.0f && volume <= 1.0f) ? volume : 0.5f;
-        s_bgm_enabled = true;
-    } else {
-        free(s_bgm_samples);
-        s_bgm_samples = NULL;
+    /* The old track stops at once; the new one is opened and prefilled
+     * without holding s_voice_lock, so SFX keep mixing meanwhile. */
+    mutexLock(&s_bgm_io_lock);
+    bgmInstall(NULL, 0.0f);
+    BgmSource src;
+    if (s_bgm_thread_running && wav_path && bgmOpen(wav_path, &src)) {
+        bgmInstall(&src, volume);
+        bgmRefill(); /* prefill so playback starts without an underrun */
     }
-    mutexUnlock(&s_voice_lock);
+    mutexUnlock(&s_bgm_io_lock);
 }
 
 void switch2SfxSetBgmEnabled(bool enabled) {
     if (!s_sfx_ready)
         return;
     mutexLock(&s_voice_lock);
-    if (!s_bgm_samples)
+    if (!s_bgm_ring)
         enabled = false;
     s_bgm_enabled = enabled;
     mutexUnlock(&s_voice_lock);
 }
 
 int switch2SfxBgmActive(void) {
-    return (s_bgm_samples && s_bgm_enabled && s_bgm_frames) ? 1 : 0;
+    return (s_bgm_ring && s_bgm_enabled && s_bgm_file_frames) ? 1 : 0;
 }
 
 void switch2SfxPlay(S2SfxId id) {
@@ -517,33 +651,7 @@ void switch2SfxExit(void) {}
 void switch2SfxSetEnabled(bool enabled) { (void)enabled; }
 void switch2SfxResetSynth(void) {}
 void switch2SfxSetSample(S2SfxId id, int16_t *samples, uint32_t frames) { (void)id; (void)samples; (void)frames; }
-void switch2SfxSetBgm(const char *wav_path, float volume) {
-    if (!s_sfx_ready)
-        return;
-    mutexLock(&s_voice_lock);
-    s_bgm_enabled = false;
-    s_bgm_frames = 0;
-    if (wav_path && bgmHeaderParse(wav_path)) {
-        /* bgmHeaderParse preloaded the whole payload into s_bgm_samples. */
-        s_bgm_phase = 0;
-        s_bgm_volume = (volume > 0.0f && volume <= 1.0f) ? volume : 0.5f;
-        s_bgm_enabled = true;
-    } else {
-        free(s_bgm_samples);
-        s_bgm_samples = NULL;
-    }
-    mutexUnlock(&s_voice_lock);
-}
-
-void switch2SfxSetBgmEnabled(bool enabled) {
-    if (!s_sfx_ready)
-        return;
-    mutexLock(&s_voice_lock);
-    if (!s_bgm_samples)
-        enabled = false;
-    s_bgm_enabled = enabled;
-    mutexUnlock(&s_voice_lock);
-}
-
+void switch2SfxSetBgm(const char *wav_path, float volume) { (void)wav_path; (void)volume; }
+void switch2SfxSetBgmEnabled(bool enabled) { (void)enabled; }
 void switch2SfxPlay(S2SfxId id) { (void)id; }
 #endif

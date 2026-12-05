@@ -22,10 +22,6 @@
 #include <switch/applets/swkbd.h>
 #endif
 
-/* Default PS4 sound pack URL (see switch2/sfx_pack.c; public archives are
- * Cloudflare-walled, so a self-hosted/GitHub zip is the reliable route). */
-#define DL_URL_DEFAULT_TEXT "https://www.sounds-resource.com/download/26815/"
-
 extern uint8_t *folder_icon_large;
 extern uint8_t *invalid_icon_large;
 extern uint8_t *theme_icon_large;
@@ -67,9 +63,8 @@ enum {
     SET_SHOW_SUBTITLE = 7,
     SET_HIDE_FOLDERS = 8,
     SET_PROFILE_NAME = 9,
-    SET_PS4_SOUNDS = 10,
-    SET_BGM = 11,
-    SET_COUNT = 12,
+    SET_BGM = 10,
+    SET_COUNT = 11,
 };
 
 typedef struct {
@@ -82,7 +77,6 @@ typedef struct {
     int sort_order;     /* 0 = Favorites First, 1 = Alphabetical */
     int show_subtitle;  /* 0 = Off, 1 = On */
     char display_name[33]; /* 32-char limit */
-    char sound_pack_url[256]; /* empty = built-in URL */
     char avatar_path[512];    /* last applied avatar JPEG; empty = none */
     int ps4_sounds_on;        /* installed pack active (toggle in Themes) */
     int bgm_on;               /* looping background music */
@@ -98,7 +92,6 @@ static Switch2Settings s_cfg = {
     .sort_order = 0,
     .show_subtitle = 1,
     .display_name = "Switchstation 2",
-    .sound_pack_url = "",
     .ps4_sounds_on = 1,
     .bgm_on = 1,
 };
@@ -409,7 +402,6 @@ static void switch2SettingsSave(void) {
     s = config_setting_add(root, "sort_order", CONFIG_TYPE_INT);    if (s) config_setting_set_int(s, s_cfg.sort_order);
     s = config_setting_add(root, "show_subtitle", CONFIG_TYPE_INT); if (s) config_setting_set_int(s, s_cfg.show_subtitle);
     s = config_setting_add(root, "display_name", CONFIG_TYPE_STRING); if (s) config_setting_set_string(s, s_cfg.display_name);
-    s = config_setting_add(root, "sound_pack_url", CONFIG_TYPE_STRING); if (s) config_setting_set_string(s, s_cfg.sound_pack_url);
     s = config_setting_add(root, "avatar_path", CONFIG_TYPE_STRING); if (s) config_setting_set_string(s, s_cfg.avatar_path);
     s = config_setting_add(root, "ps4_sounds_on", CONFIG_TYPE_INT); if (s) config_setting_set_int(s, s_cfg.ps4_sounds_on);
     s = config_setting_add(root, "bgm_on", CONFIG_TYPE_INT); if (s) config_setting_set_int(s, s_cfg.bgm_on);
@@ -438,9 +430,6 @@ static void switch2SettingsLoad(void) {
         const char *dname = NULL;
         if (config_lookup_string(&cfg, "display_name", &dname) && dname[0])
             snprintf(s_cfg.display_name, sizeof(s_cfg.display_name), "%.32s", dname);
-        const char *packurl = NULL;
-        if (config_lookup_string(&cfg, "sound_pack_url", &packurl))
-            snprintf(s_cfg.sound_pack_url, sizeof(s_cfg.sound_pack_url), "%.255s", packurl);
         const char *avpath = NULL;
         if (config_lookup_string(&cfg, "avatar_path", &avpath))
             snprintf(s_cfg.avatar_path, sizeof(s_cfg.avatar_path), "%.511s", avpath);
@@ -457,8 +446,6 @@ void switch2UiInit(ThemePreset system_preset) {
     if (s_cfg.theme_mode != 0)
         switch2ApplyThemeSetting();
     s_view = (s_cfg.default_view == 1) ? S2View_Grid : S2View_Carousel;
-    if (s_cfg.sound_pack_url[0])
-        sfxPackSetUrl(s_cfg.sound_pack_url);
     if (s_cfg.ui_style == 1 && sfxPackInstalled()) {
         /* Load the installed pack (cues + bgm) whenever it exists; the
          * Themes toggle only governs the SFX cues, bgm_on governs the music,
@@ -9322,12 +9309,6 @@ static const char *settingValueText(int idx) {
         return menuHiddenFoldersEnabled() ? "On" : "Off";
     case SET_PROFILE_NAME:
         return s_cfg.display_name;
-    case SET_PS4_SOUNDS:
-        if (sfxPackState() == SfxDl_Running)
-            return "Downloading...";
-        if (sfxPackState() == SfxDl_Error)
-            return "Failed";
-        return sfxPackInstalled() ? "Installed" : "Get";
     default:
         return "";
     }
@@ -9902,7 +9883,6 @@ static void drawSettingsView(void) {
         "Show Author & Version",
         "Hide Folders",
         "Profile Name",
-        "PS4 System Sounds",
         "Background Music",
     };
 
@@ -9931,28 +9911,6 @@ static void drawSettingsView(void) {
                  (uint32_t)(rcy + fontBaselineOffset(interuiregular18)),
                  focused || ps4 ? txt : makeColorMuted(txt, dark ? 220 : 210), kLabels[item]);
 
-        if (item == SET_PS4_SOUNDS && sfxPackState() == SfxDl_Running) {
-            const float bw = 140.0f;
-            const float bx = SETTINGS_LIST_X + SETTINGS_LIST_W - 26.0f - bw;
-            renderRectF(bx, rcy - 3.0f, bw, 6.0f, makeRGBA(255, 255, 255, 60));
-            renderRectF(bx, rcy - 3.0f, bw * (float)sfxPackProgress() / 100.0f, 6.0f,
-                        makeRGBA(124, 232, 255, 255));
-            char pct[16];
-            snprintf(pct, sizeof(pct), "%u%%", sfxPackProgress());
-            uint32_t pw = 0, ph = 0;
-            GetTextDimensions(interuiregular14, pct, &pw, &ph);
-            DrawText(interuiregular14, (uint32_t)(bx - (float)pw - 10.0f),
-                     (uint32_t)(rcy + fontBaselineOffset(interuiregular14)),
-                     MakeColor(255, 255, 255, 220), pct);
-            continue;
-        }
-        if (item == SET_PS4_SOUNDS && sfxPackState() == SfxDl_Error) {
-            DrawTextTruncate(interuiregular14,
-                             (uint32_t)(SETTINGS_LIST_X + SETTINGS_LIST_W - 26.0f - 360.0f),
-                             (uint32_t)(rcy + fontBaselineOffset(interuiregular14)),
-                             MakeColor(255, 255, 255, 190), sfxPackStatusText(), 360, "...");
-            continue;
-        }
         /* Value on right ("< Value >" when focused, clean value otherwise) */
         const char *val = settingValueText(item);
         char valBuf[64];
@@ -10013,7 +9971,6 @@ static void drawSettingsView(void) {
 }
 
 static void updateAnimations(void) {
-    sfxPackPoll();
     /* Trigger elastic pop spring whenever focused item changes */
     if (s_sel != s_last_sel || (s_focus == S2Focus_Apps && s_last_focus != S2Focus_Apps)) {
         s_app_pop = 0.0f;

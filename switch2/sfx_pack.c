@@ -1,10 +1,9 @@
 /* SPDX-License-Identifier: ISC
- * PS4 system sound pack downloader + loader.
+ * PS4-style theme sound pack loader.
  *
- * Downloads the public PlayStation 4 System BIOS .wav rip (The Sounds
- * Resource, id 26815) into themes/ps4-orbis/sounds/, keeping only the UI
- * cues hbmenu uses. Sony retains copyright on the audio: the pack is
- * always user-fetched at runtime, never bundled.
+ * Installs a sound-pack zip the user put on the SD card into
+ * themes/ps4-orbis/ (UI cues + theme.json + bgm.wav) and feeds the
+ * installed cues to the SFX engine. Nothing is downloaded or bundled.
  */
 #include "sfx_pack.h"
 
@@ -21,14 +20,10 @@
 #include <physfs.h>
 
 #include "switch2_sfx.h"
-#include "../nx_main/http.h"
 
 extern char *menuGetRootBasePath(void);
 
 #define PACK_ID      "ps4-orbis"
-#define DL_URL_DEFAULT "https://www.sounds-resource.com/download/26815/"
-#define DL_URL_DEFAULT_TEXT DL_URL_DEFAULT /* exposed to switch2_ui.c */
-#define DL_REFERER   "https://www.sounds-resource.com/playstation_4/systembios/sound/26815/"
 
 /* Raw rip filename (often truncated inside the archive) -> clean target */
 static const struct {
@@ -86,14 +81,6 @@ static int jsonGetString(const char *buf, const char *key, char *out, size_t out
     return out[0] != 0;
 }
 
-static char s_url[512] = DL_URL_DEFAULT;
-
-static bool s_http_ready = false; /* network+TLS, initialized on the UI thread */
-
-static volatile int s_state = SfxDl_Idle;
-static volatile unsigned s_progress = 0;
-static char s_status[128] = "";
-
 static void packDir(char *out, size_t sz);
 
 /* Reads "bgmVolume" from themes/<pack>/theme.json (default 0.5). Only one
@@ -120,13 +107,6 @@ static float packBgmVolume(void) {
     if (vol > 0.0f && vol <= 1.0f)
         return vol;
     return 0.5f;
-}
-
-void sfxPackSetUrl(const char *url) {
-    if (url && url[0])
-        snprintf(s_url, sizeof(s_url), "%.255s", url);
-    else
-        snprintf(s_url, sizeof(s_url), "%s", DL_URL_DEFAULT);
 }
 
 static void packDir(char *out, size_t sz) {
@@ -333,14 +313,6 @@ static void mkdirChain(const char *base, const char *rel) {
     free(seg);
 }
 
-static void dlProgress(unsigned long long received, unsigned long long total, void *user) {
-    (void)user;
-    if (total)
-        s_progress = (unsigned)(received * 100 / total);
-    else
-        s_progress = (unsigned)((received / 1024) % 100); /* KB counter fallback */
-}
-
 /* Copy one zip entry (by mounted path) to a destination file, streaming in
  * 64KB chunks: no size cap, no whole-file allocation (bgm.wav is ~18MB). */
 static void copyEntry(const char *src_mounted, const char *dst) {
@@ -478,95 +450,3 @@ int sfxPackInstallZip(const char *zip_path, char *err, size_t err_size) {
     }
     return count;
 }
-
-static void downloadThread(void *arg) {
-    (void)arg;
-    char err[256] = "";
-    char base[512];
-    char sounds[512];
-    char zip[512];
-    packDir(base, sizeof(base));
-    soundsDir(sounds, sizeof(sounds));
-    snprintf(zip, sizeof(zip), "%s/.tmp_ps4_rip.zip", base);
-
-    (void)err;
-    s_state = SfxDl_Running;
-    s_progress = 0;
-
-    char sha[65] = "";
-    const int rc = http_download_progress(s_url[0] ? s_url : DL_URL_DEFAULT, zip, sha,
-                                          err, sizeof(err), dlProgress, NULL);
-
-    if (rc != 0) {
-        remove(zip);
-        snprintf(s_status, sizeof(s_status), "Download failed: %s",
-                 err[0] ? err : http_result_text(rc));
-        s_state = SfxDl_Error;
-        return;
-    }
-
-    snprintf(s_status, sizeof(s_status), "Extracting sounds...");
-    extractPack(zip, sounds, base);
-    remove(zip);
-
-    if (!sfxPackInstalled()) {
-        snprintf(s_status, sizeof(s_status), "Archive did not contain the PS4 UI sounds");
-        s_state = SfxDl_Error;
-        return;
-    }
-
-    snprintf(s_status, sizeof(s_status), "PS4 sounds installed");
-    s_state = SfxDl_Done;
-}
-
-static Thread s_thread;
-static volatile bool s_thread_active = false;
-
-/* Must run on the main/UI thread every frame: reaps the worker and applies
- * the pack. Touching the SFX engine from the worker would race with
- * playback (crash), so sample loading + the completion chime happen here. */
-void sfxPackPoll(void) {
-    if (!s_thread_active || s_state == SfxDl_Running)
-        return;
-    threadWaitForExit(&s_thread);
-    threadClose(&s_thread);
-    s_thread_active = false;
-    if (s_http_ready) {
-        http_global_exit(); /* no-op for sockets owned by the host env */
-        s_http_ready = false;
-    }
-    if (s_state == SfxDl_Done) {
-        sfxPackLoadActive();
-        switch2SfxPlay(S2Sfx_Notification);
-    }
-}
-
-void sfxPackStartDownload(void) {
-    if (s_thread_active)
-        return;
-    /* sockets + SSL must come up on the UI thread (brewstore does the same);
-     * doing this inside the worker crashes the process. */
-    if (!s_http_ready) {
-        char err[256] = "";
-        http_set_referer(DL_REFERER);
-        if (http_global_init(err, sizeof(err)) != 0) {
-            snprintf(s_status, sizeof(s_status), "%s", err);
-            s_state = SfxDl_Error;
-            return;
-        }
-        s_http_ready = true;
-    }
-    /* TLS + resolver need a large stack: 256KB like brewstore's downloader. */
-    Result rc = threadCreate(&s_thread, downloadThread, NULL, NULL, 0x40000, 0x2C, -2);
-    if (R_FAILED(rc)) {
-        snprintf(s_status, sizeof(s_status), "threadCreate failed");
-        s_state = SfxDl_Error;
-        return;
-    }
-    s_thread_active = true;
-    threadStart(&s_thread);
-}
-
-SfxDlState sfxPackState(void)   { return (SfxDlState)s_state; }
-unsigned sfxPackProgress(void)  { return s_progress; }
-const char *sfxPackStatusText(void) { return s_status; }
