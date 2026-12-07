@@ -282,6 +282,8 @@ int main(int argc, char **argv)
 
     mouseExit();
     #ifdef __SWITCH2__
+    extern void hbHenReloadExit(void);
+    hbHenReloadExit();
     switch2SfxExit();
     #endif
     fontExit();

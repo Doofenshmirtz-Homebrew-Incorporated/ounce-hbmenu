@@ -14,6 +14,7 @@
 #include "switch2_ui.h"
 #include "switch2_sfx.h"
 #include "avatar_tool.h"
+#include "hen_reload.h"
 #include "plugin_settings.h"
 #include "sfx_pack.h"
 #include "render.h"
@@ -64,7 +65,8 @@ enum {
     SET_HIDE_FOLDERS = 8,
     SET_PROFILE_NAME = 9,
     SET_BGM = 10,
-    SET_COUNT = 11,
+    SET_RELOAD_KAIHEN = 11,
+    SET_COUNT = 12,
 };
 
 typedef struct {
@@ -440,6 +442,7 @@ static void switch2SettingsLoad(void) {
 }
 
 void switch2UiInit(ThemePreset system_preset) {
+    hbHenReloadInit();
     s_system_preset = system_preset;
     switch2SettingsLoad();
     switch2SfxSetEnabled(s_cfg.ui_sounds != 0);
@@ -9177,10 +9180,12 @@ static void drawBottomCommandStrip(menu_s *menu) {
 /* Settings rows per style: PS4 hides Theme and adds Profile Name and
  * PS4 System Sounds at the end. */
 static int settingsRowCount(void) {
-    return (s_cfg.ui_style == 1) ? 9 : 9;
+    return 10;
 }
 
 static int settingsRowItem(int row) {
+    if (row == 9)
+        return SET_RELOAD_KAIHEN;
     if (s_cfg.ui_style != 1)
         return row; /* Switch 2: items 0..8 */
     if (row == 8)
@@ -9309,6 +9314,8 @@ static const char *settingValueText(int idx) {
         return menuHiddenFoldersEnabled() ? "On" : "Off";
     case SET_PROFILE_NAME:
         return s_cfg.display_name;
+    case SET_RELOAD_KAIHEN:
+        return "Press A";
     default:
         return "";
     }
@@ -9884,6 +9891,7 @@ static void drawSettingsView(void) {
         "Hide Folders",
         "Profile Name",
         "Background Music",
+        "Reload kaiHEN",
     };
 
     for (int i = 0; i < settingsRowCount(); i++) {
@@ -9916,6 +9924,8 @@ static void drawSettingsView(void) {
         char valBuf[64];
         if (item == SET_PROFILE_NAME && s_name_edit)
             snprintf(valBuf, sizeof(valBuf), "%.*s_", s_name_cursor, s_cfg.display_name);
+        else if (item == SET_RELOAD_KAIHEN)
+            snprintf(valBuf, sizeof(valBuf), "%s", val);
         else if (focused)
             snprintf(valBuf, sizeof(valBuf), "\u25C2  %s  \u25B8", val);
         else
@@ -10227,6 +10237,111 @@ static void drawTransitionVeil(void) {
     }
 }
 
+static void drawHenReloadOverlay(void) {
+    if (!hbHenReloadIsActive())
+        return;
+    HbHenReloadView v;
+    hbHenReloadGetView(&v);
+
+    renderRectF(0.0f, 0.0f, SCREEN_W, SCREEN_H, makeRGBA(0, 0, 0, 185));
+
+    const float pw = 740.0f, ph = 330.0f;
+    const float px = (SCREEN_W - pw) * 0.5f;
+    const float py = (SCREEN_H - ph) * 0.5f;
+    renderRoundedRectF(px, py, pw, ph, 14.0f, makeRGBA(24, 27, 35, 255));
+
+    uint32_t bar_col = makeRGBA(95, 170, 255, 255);
+    if (v.phase == HbHenReload_Result)
+        bar_col = v.good ? makeRGBA(82, 200, 120, 255) : makeRGBA(230, 88, 88, 255);
+    renderRectF(px, py, pw, 4.0f, bar_col);
+
+    const color_t white = MakeColor(240, 244, 250, 255);
+    const color_t muted = MakeColor(160, 170, 188, 255);
+
+    const char *title = (v.phase == HbHenReload_Confirm) ? "Reload kaiHEN" : v.title;
+    DrawText(interuiregular18, (uint32_t)(px + 30.0f), (uint32_t)(py + 46.0f), white, title);
+
+    const char *body = (v.phase == HbHenReload_Confirm)
+        ? "Reload kaiHEN without restarting the console?\n"
+          "Running plugins will restart and hbmenu will close to\n"
+          "the HOME Menu when the reload finishes."
+        : v.text;
+
+    /* Draw body lines split on '\n' (and soft-wrapped at 66 chars). */
+    float ly = py + 92.0f;
+    const char *p = body;
+    for (int lines = 0; *p && lines < 6; lines++) {
+        char line[96];
+        size_t len = 0;
+        while (p[len] && p[len] != '\n' && len < 66)
+            len++;
+        if (p[len] && p[len] != '\n') {
+            size_t cut = len;
+            while (cut > 20 && p[cut - 1] != ' ')
+                cut--;
+            if (cut > 20)
+                len = cut;
+        }
+        memcpy(line, p, len);
+        line[len] = '\0';
+        DrawText(interuiregular14, (uint32_t)(px + 30.0f), (uint32_t)ly, muted, line);
+        ly += 26.0f;
+        p += len;
+        if (*p == '\n')
+            p++;
+    }
+
+    if (v.phase == HbHenReload_Confirm) {
+        const char *labels[2] = { "Reload kaiHEN", "Cancel" };
+        const float bw = 290.0f, bh = 46.0f, by = py + ph - 92.0f;
+        for (int i = 0; i < 2; i++) {
+            const bool sel = (i == 1) == v.confirm_cancel;
+            const float bx = px + 30.0f + (float)i * (bw + 100.0f);
+            renderRoundedRectF(bx, by, bw, bh, 8.0f,
+                               sel ? makeRGBA(95, 170, 255, 255) : makeRGBA(38, 43, 55, 255));
+            uint32_t tw = 0, th = 0;
+            GetTextDimensions(interuiregular18, labels[i], &tw, &th);
+            DrawText(interuiregular18, (uint32_t)(bx + (bw - (float)tw) * 0.5f),
+                     (uint32_t)(by + 30.0f), sel ? white : muted, labels[i]);
+        }
+        const char *foot = "Left/Right choose   A confirm   B cancel";
+        uint32_t fw = 0, fh = 0;
+        GetTextDimensions(interuiregular14, foot, &fw, &fh);
+        DrawText(interuiregular14, (uint32_t)(px + (pw - (float)fw) * 0.5f),
+                 (uint32_t)(py + ph - 18.0f), muted, foot);
+    } else if (v.phase == HbHenReload_Busy) {
+        const float bx = px + 30.0f, by = py + ph - 88.0f, bw = pw - 60.0f, bh = 18.0f;
+        renderRoundedRectF(bx, by, bw, bh, 6.0f, makeRGBA(38, 43, 55, 255));
+        if (v.fraction >= 0.0f) {
+            float f = v.fraction > 1.0f ? 1.0f : v.fraction;
+            if (f > 0.0f)
+                renderRoundedRectF(bx, by, bw * f, bh, 6.0f, makeRGBA(95, 170, 255, 255));
+        }
+        if (v.locked) {
+            const char *note = "Do not turn off the console. HOME button is locked.";
+            uint32_t nw = 0, nh = 0;
+            GetTextDimensions(interuiregular14, note, &nw, &nh);
+            DrawText(interuiregular14, (uint32_t)(px + (pw - (float)nw) * 0.5f),
+                     (uint32_t)(py + ph - 26.0f), muted, note);
+        }
+    } else if (v.phase == HbHenReload_Result) {
+        const char *label = v.exit_home ? "Close to HOME Menu" : "OK";
+        const float bw = 320.0f, bh = 46.0f;
+        const float bx = px + (pw - bw) * 0.5f;
+        const float by = py + ph - 88.0f;
+        renderRoundedRectF(bx, by, bw, bh, 8.0f, makeRGBA(95, 170, 255, 255));
+        uint32_t tw = 0, th = 0;
+        GetTextDimensions(interuiregular18, label, &tw, &th);
+        DrawText(interuiregular18, (uint32_t)(bx + (bw - (float)tw) * 0.5f),
+                 (uint32_t)(by + 30.0f), white, label);
+        const char *foot = v.exit_home ? "A close" : "A / B continue";
+        uint32_t fw = 0, fh = 0;
+        GetTextDimensions(interuiregular14, foot, &fw, &fh);
+        DrawText(interuiregular14, (uint32_t)(px + (pw - (float)fw) * 0.5f),
+                 (uint32_t)(py + ph - 18.0f), muted, foot);
+    }
+}
+
 void switch2MenuDraw(void) {
     menu_s *menu = menuGetCurrent();
     rebuildVisibleList(menu);
@@ -10249,6 +10364,7 @@ void switch2MenuDraw(void) {
     if (s_view == S2View_Settings) {
         drawSettingsView();
         drawTransitionVeil();
+        drawHenReloadOverlay();
         return;
     }
 
@@ -10276,6 +10392,7 @@ void switch2MenuDraw(void) {
     drawTransitionVeil();
     drawPS4BootOverlay();
     drawPS4LaunchOverlay();
+    drawHenReloadOverlay();
 }
 
 bool switch2MenuUpdate(u64 down) {
@@ -10289,6 +10406,14 @@ bool switch2MenuUpdate(u64 down) {
     if (s_exit_requested) {
         s_exit_requested = false;
         return true;
+    }
+
+    if (hbHenReloadIsActive()) {
+        if (hbHenReloadUpdate(down)) {
+            uiExitLoop();
+            return true;
+        }
+        return false;
     }
 
     /* PS4 game start animation: hold input until 1500ms Sequence B finishes, then launch */
@@ -10616,10 +10741,22 @@ bool switch2MenuUpdate(u64 down) {
                 s_settings_sel++;
                 switch2SfxPlay(S2Sfx_Move);
             }
-        } else if (down & (HidNpadButton_AnyRight | HidNpadButton_A)) {
-            changeSetting(settingsRowItem(s_settings_sel), +1);
+        } else if (down & HidNpadButton_A) {
+            const int item = settingsRowItem(s_settings_sel);
+            if (item == SET_RELOAD_KAIHEN) {
+                switch2SfxPlay(S2Sfx_Confirm);
+                hbHenReloadOpenConfirm();
+            } else {
+                changeSetting(item, +1);
+            }
+        } else if (down & HidNpadButton_AnyRight) {
+            const int item = settingsRowItem(s_settings_sel);
+            if (item != SET_RELOAD_KAIHEN)
+                changeSetting(item, +1);
         } else if (down & HidNpadButton_AnyLeft) {
-            changeSetting(settingsRowItem(s_settings_sel), -1);
+            const int item = settingsRowItem(s_settings_sel);
+            if (item != SET_RELOAD_KAIHEN)
+                changeSetting(item, -1);
         }
         return false;
     }
