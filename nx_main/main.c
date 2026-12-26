@@ -44,8 +44,11 @@ extern u32 __nx_applet_exit_mode;
 int main(int argc, char **argv)
 {
     /* Fast-path Auto-Donor Pivot handoff: only chain when /kaihen/autolaunch.txt
-       starts with "once:" so stale or unrelated files never hijack HBMenu. */
-    if (envHasNextLoad() && fileExists("sdmc:/kaihen/autolaunch.txt")) {
+       starts with "once:" so stale or unrelated files never hijack HBMenu.
+       Skip it if the previous load failed, otherwise a loader that can't
+       start keeps bouncing back here and gets chained again forever. */
+    if (envHasNextLoad() && R_SUCCEEDED(envGetLastLoadResult()) &&
+        fileExists("sdmc:/kaihen/autolaunch.txt")) {
         char head[8] = {0};
         FILE *af = fopen("sdmc:/kaihen/autolaunch.txt", "rb");
         if (af) {
