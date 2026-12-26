@@ -143,17 +143,20 @@ bool menuIsSettingsMenu(void);
 }
 #endif
 
+// Returns the last '.' in str, or the terminating NUL if there is none.
 static inline char* getExtension(const char* str)
 {
+    const char* end = str+strlen(str);
     const char* p;
-    for (p = str+strlen(str); p >= str && *p != '.'; p--);
-    return (char*)p;
+    for (p = end; p > str && *p != '.'; p--);
+    return (char*)(*p == '.' ? p : end);
 }
 
+// Returns the last '/' in str, or str itself if there is none.
 static inline char* getSlash(const char* str)
 {
     const char* p;
-    for (p = str+strlen(str); p >= str && *p != '/'; p--);
+    for (p = str+strlen(str); p > str && *p != '/'; p--);
     return (char*)p;
 }
 
