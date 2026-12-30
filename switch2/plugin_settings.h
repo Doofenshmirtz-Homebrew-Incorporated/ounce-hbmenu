@@ -7,9 +7,15 @@
 #include <stdint.h>
 #include <kaihen/plugin.h>
 #include <kaihen/plugin_settings.h>
+#include "plugin_manager.h"
 
-#define HB_PLUGIN_MAX 16
-#define HB_PLUGIN_OPTION_MAX 16
+#define HB_PLUGIN_MAX 32
+#define HB_PLUGIN_OPTION_MAX 20
+#define HB_PLUGIN_KEY_START       "__plugin_start"
+#define HB_PLUGIN_KEY_RESTART     "__plugin_restart"
+#define HB_PLUGIN_KEY_STOP        "__plugin_stop"
+#define HB_PLUGIN_KEY_FORCE_STOP  "__plugin_force_stop"
+#define HB_PLUGIN_KEY_BOOT_START  "__plugin_boot_start"
 #define HB_PLUGIN_KEY_COPY_SAVES  "__copy_nand_saves"
 #define HB_PLUGIN_KEY_CLEAR_CACHE "__clear_romfs_cache"
 #define HB_PLUGIN_KEY_MANAGE_MODS "__manage_game_mods"
@@ -30,8 +36,10 @@ typedef struct {
 typedef struct {
     char name[HEN_PLUGIN_NAME_SIZE];      /* display name (GetInfo, may be a label) */
     char reg_name[HEN_PLUGIN_NAME_SIZE];  /* name HEN registered the plugin under */
+    HbManagedPlugin managed;              /* live state, SD presence, manual.flag */
     KaihenPluginSetting options[HB_PLUGIN_OPTION_MAX];
     int option_count;
+    int ipc_option_count;                 /* live IPC settings count (excluding lifecycle rows) */
 } HbPluginSettings;
 
 typedef struct {

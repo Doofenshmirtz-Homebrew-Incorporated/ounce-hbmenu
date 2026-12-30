@@ -6,6 +6,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <strings.h>
 #include <sys/stat.h>
 #include <kaihen.h>
 
@@ -27,58 +28,44 @@ static void copyName(char* dst, size_t dst_size, const char* src) {
     snprintf(dst, dst_size, "%s", src);
 }
 
-int hbPluginSettingsLoad(HbPluginSettingsList* out) {
-    if (!out)
-        return 0;
-    memset(out, 0, sizeof(*out));
+static void appendSyntheticOption(HbPluginSettings* entry, const char* key,
+                                  const char* label, uint8_t value) {
+    if (entry->option_count >= HB_PLUGIN_OPTION_MAX)
+        return;
+    KaihenPluginSetting opt;
+    memset(&opt, 0, sizeof(opt));
+    copyName(opt.key, sizeof(opt.key), key);
+    copyName(opt.label, sizeof(opt.label), label);
+    opt.type = KaihenPluginSetting_Bool;
+    opt.value = value;
+    opt.min = 0;
+    opt.max = 1;
+    opt.step = 1;
+    entry->options[entry->option_count++] = opt;
+}
 
-    Service hen;
-    Result rc = openHen(&hen);
-    if (R_FAILED(rc))
-        return 0;
-    out->hen_available = true;
+static void populateIpcOptions(Service* hen, HbPluginSettings* entry) {
+    if (!hen || !serviceIsActive(hen))
+        return;
+    HenPluginName plugin_name;
+    memset(&plugin_name, 0, sizeof(plugin_name));
+    copyName(plugin_name.name, sizeof(plugin_name.name), entry->reg_name);
 
-    u32 count = 0;
-    rc = henGetPluginCount(&hen, &count);
-    if (R_FAILED(rc)) {
-        serviceClose(&hen);
-        return 0;
-    }
-    if (count > HB_PLUGIN_MAX)
-        count = HB_PLUGIN_MAX;
+    Service plugin;
+    if (R_FAILED(henOpenPlugin(hen, &plugin_name, &plugin)))
+        return;
 
-    for (u32 i = 0; i < count; i++) {
-        HenPluginName plugin_name;
-        memset(&plugin_name, 0, sizeof(plugin_name));
-        if (R_FAILED(henGetPluginName(&hen, i, &plugin_name)))
-            continue;
-        plugin_name.name[sizeof(plugin_name.name) - 1] = '\0';
-        if (!plugin_name.name[0])
-            continue;
-
-        Service plugin;
-        if (R_FAILED(henOpenPlugin(&hen, &plugin_name, &plugin)))
-            continue;
-
-        KaihenPluginSettingsInfo info;
-        memset(&info, 0, sizeof(info));
-        rc = kaihenPluginSettingsGetInfo(&plugin, &info);
-        if (R_FAILED(rc) || info.magic != KAIHEN_PLUGIN_SETTINGS_MAGIC ||
-            info.version > KAIHEN_PLUGIN_SETTINGS_VERSION || info.count == 0) {
-            serviceClose(&plugin);
-            continue;
-        }
-
-        HbPluginSettings* entry = &out->plugins[out->count];
-        copyName(entry->name, sizeof(entry->name),
-                 info.name[0] ? info.name : plugin_name.name);
-        /* HEN opens plugins by the name the bootstrap registered (the
-         * file name), not by the display name from GetInfo. */
-        copyName(entry->reg_name, sizeof(entry->reg_name), plugin_name.name);
+    KaihenPluginSettingsInfo info;
+    memset(&info, 0, sizeof(info));
+    Result rc = kaihenPluginSettingsGetInfo(&plugin, &info);
+    if (R_SUCCEEDED(rc) && info.magic == KAIHEN_PLUGIN_SETTINGS_MAGIC &&
+        info.version <= KAIHEN_PLUGIN_SETTINGS_VERSION && info.count > 0) {
+        if (info.name[0])
+            copyName(entry->name, sizeof(entry->name), info.name);
         u32 option_count = info.count;
         if (option_count > HB_PLUGIN_OPTION_MAX)
             option_count = HB_PLUGIN_OPTION_MAX;
-        for (u32 option = 0; option < option_count; option++) {
+        for (u32 option = 0; option < option_count && entry->option_count < HB_PLUGIN_OPTION_MAX; option++) {
             KaihenPluginSetting setting;
             memset(&setting, 0, sizeof(setting));
             if (R_FAILED(kaihenPluginSettingsGetSetting(&plugin, option, &setting)))
@@ -88,25 +75,98 @@ int hbPluginSettingsLoad(HbPluginSettingsList* out) {
             if (!setting.key[0] || !setting.label[0])
                 continue;
             entry->options[entry->option_count++] = setting;
+            entry->ipc_option_count++;
         }
-        serviceClose(&plugin);
+    }
+    serviceClose(&plugin);
 
-        if (strcmp(entry->reg_name, "nupvfs") == 0) {
-            static const struct { const char* key; const char* label; } actions[] = {
-                { HB_PLUGIN_KEY_COPY_SAVES,  "Copy NAND Saves -> SD" },
-                { HB_PLUGIN_KEY_CLEAR_CACHE, "Clear RomFS Cache" },
-                { HB_PLUGIN_KEY_MANAGE_MODS, "Manage Game Mods" },
-            };
-            for (size_t a = 0; a < sizeof(actions) / sizeof(actions[0]) &&
-                               entry->option_count < HB_PLUGIN_OPTION_MAX; a++) {
-                KaihenPluginSetting action;
-                memset(&action, 0, sizeof(action));
-                copyName(action.key, sizeof(action.key), actions[a].key);
-                copyName(action.label, sizeof(action.label), actions[a].label);
-                action.type = KaihenPluginSetting_Bool;
-                entry->options[entry->option_count++] = action;
+    if (strcmp(entry->reg_name, "nupvfs") == 0 && entry->ipc_option_count > 0) {
+        appendSyntheticOption(entry, HB_PLUGIN_KEY_COPY_SAVES,  "Copy NAND Saves -> SD", 0);
+        appendSyntheticOption(entry, HB_PLUGIN_KEY_CLEAR_CACHE, "Clear RomFS Cache", 0);
+        appendSyntheticOption(entry, HB_PLUGIN_KEY_MANAGE_MODS, "Manage Game Mods", 0);
+    }
+}
+
+int hbPluginSettingsLoad(HbPluginSettingsList* out) {
+    if (!out)
+        return 0;
+    memset(out, 0, sizeof(*out));
+
+    Service hen = {0};
+    const bool hen_ok = R_SUCCEEDED(openHen(&hen));
+    out->hen_available = hen_ok;
+
+    /* 1. Discover every plugin on SD (/kaihen/plugins/) and running under HEN. */
+    static HbManagedPlugin managed[HB_PLUGIN_MAX];
+    int managed_count = hbPluginManagerScan(hen_ok ? &hen : NULL, managed, HB_PLUGIN_MAX);
+
+    /* 2. Also include any published HEN IPC plugin (e.g. dynamically hosted .nro)
+     *    not already in the scanned list. */
+    if (hen_ok) {
+        u32 pub_count = 0;
+        if (R_SUCCEEDED(henGetPluginCount(&hen, &pub_count))) {
+            if (pub_count > HB_PLUGIN_MAX)
+                pub_count = HB_PLUGIN_MAX;
+            for (u32 i = 0; i < pub_count && managed_count < HB_PLUGIN_MAX; i++) {
+                HenPluginName pname;
+                memset(&pname, 0, sizeof(pname));
+                if (R_FAILED(henGetPluginName(&hen, i, &pname)))
+                    continue;
+                pname.name[sizeof(pname.name) - 1] = '\0';
+                if (!pname.name[0])
+                    continue;
+                bool exists = false;
+                for (int j = 0; j < managed_count; j++) {
+                    if (strcasecmp(managed[j].name, pname.name) == 0) {
+                        exists = true;
+                        break;
+                    }
+                }
+                if (!exists) {
+                    HbManagedPlugin* p = &managed[managed_count++];
+                    memset(p, 0, sizeof(*p));
+                    copyName(p->name, sizeof(p->name), pname.name);
+                    HenPluginProcess proc;
+                    memset(&proc, 0, sizeof(proc));
+                    if (R_SUCCEEDED(henGetPluginProcess(&hen, &pname, &proc)) &&
+                        proc.state != HenPluginState_Stopped) {
+                        p->state = proc.state;
+                    } else {
+                        p->state = HenPluginState_Running;
+                        p->ipc_only = true;
+                    }
+                    p->start_at_boot = true;
+                }
             }
         }
+    }
+
+    for (int i = 0; i < managed_count && out->count < HB_PLUGIN_MAX; i++) {
+        HbPluginSettings* entry = &out->plugins[out->count];
+        memset(entry, 0, sizeof(*entry));
+        entry->managed = managed[i];
+        copyName(entry->name, sizeof(entry->name), managed[i].name);
+        copyName(entry->reg_name, sizeof(entry->reg_name), managed[i].name);
+
+        const bool running = (managed[i].state != HenPluginState_Stopped);
+        if (hen_ok && !managed[i].ipc_only) {
+            if (!running && managed[i].on_sd)
+                appendSyntheticOption(entry, HB_PLUGIN_KEY_START, "Start Plugin", 0);
+            if (running && managed[i].on_sd)
+                appendSyntheticOption(entry, HB_PLUGIN_KEY_RESTART,
+                                      managed[i].changed ? "Restart Plugin (New File)" : "Restart Plugin", 0);
+            if (running) {
+                appendSyntheticOption(entry, HB_PLUGIN_KEY_STOP, "Stop Plugin", 0);
+                appendSyntheticOption(entry, HB_PLUGIN_KEY_FORCE_STOP, "Force Stop Plugin", 0);
+            }
+        }
+        if (managed[i].on_sd) {
+            appendSyntheticOption(entry, HB_PLUGIN_KEY_BOOT_START, "Start at Boot",
+                                  managed[i].start_at_boot ? 1 : 0);
+        }
+
+        if (hen_ok && running)
+            populateIpcOptions(&hen, entry);
 
         if (entry->option_count > 0)
             out->count++;
@@ -114,7 +174,8 @@ int hbPluginSettingsLoad(HbPluginSettingsList* out) {
             memset(entry, 0, sizeof(*entry));
     }
 
-    serviceClose(&hen);
+    if (hen_ok)
+        serviceClose(&hen);
     return out->count;
 }
 

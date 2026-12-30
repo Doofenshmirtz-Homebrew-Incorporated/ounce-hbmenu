@@ -9380,10 +9380,36 @@ static void applyThemeAt(int index) {
 }
 
 static void refreshPluginSettings(void) {
+    char prev_reg[HEN_PLUGIN_NAME_SIZE] = {0};
+    if (s_plugin_sel >= 0 && s_plugin_sel < s_plugin_settings.count)
+        snprintf(prev_reg, sizeof(prev_reg), "%s", s_plugin_settings.plugins[s_plugin_sel].reg_name);
     hbPluginSettingsLoad(&s_plugin_settings);
     s_plugin_settings_loaded = true;
+    if (prev_reg[0]) {
+        for (int i = 0; i < s_plugin_settings.count; i++) {
+            if (strcmp(s_plugin_settings.plugins[i].reg_name, prev_reg) == 0) {
+                s_plugin_sel = i;
+                break;
+            }
+        }
+    }
     if (s_plugin_sel >= s_plugin_settings.count)
         s_plugin_sel = s_plugin_settings.count > 0 ? s_plugin_settings.count - 1 : 0;
+    if (s_plugin_sel < s_plugin_settings.count &&
+        s_plugin_option_sel >= s_plugin_settings.plugins[s_plugin_sel].option_count) {
+        int oc = s_plugin_settings.plugins[s_plugin_sel].option_count;
+        s_plugin_option_sel = oc > 0 ? oc - 1 : 0;
+    }
+}
+
+static bool isPluginActionKey(const char *key) {
+    return strcmp(key, HB_PLUGIN_KEY_START) == 0 ||
+           strcmp(key, HB_PLUGIN_KEY_RESTART) == 0 ||
+           strcmp(key, HB_PLUGIN_KEY_STOP) == 0 ||
+           strcmp(key, HB_PLUGIN_KEY_FORCE_STOP) == 0 ||
+           strcmp(key, HB_PLUGIN_KEY_COPY_SAVES) == 0 ||
+           strcmp(key, HB_PLUGIN_KEY_CLEAR_CACHE) == 0 ||
+           strcmp(key, HB_PLUGIN_KEY_MANAGE_MODS) == 0;
 }
 
 static void changePluginSetting(int delta) {
@@ -9393,6 +9419,41 @@ static void changePluginSetting(int delta) {
     if (s_plugin_option_sel < 0 || s_plugin_option_sel >= plugin->option_count)
         return;
     KaihenPluginSetting *option = &plugin->options[s_plugin_option_sel];
+
+    /* kaiHEN 1.0.0 plugin lifecycle actions and flags/manual.flag boot toggle */
+    if (strcmp(option->key, HB_PLUGIN_KEY_START) == 0 ||
+        strcmp(option->key, HB_PLUGIN_KEY_RESTART) == 0 ||
+        strcmp(option->key, HB_PLUGIN_KEY_STOP) == 0 ||
+        strcmp(option->key, HB_PLUGIN_KEY_FORCE_STOP) == 0) {
+        if (delta <= 0) return;
+        HenPluginAction act = HenPluginAction_Start;
+        if (strcmp(option->key, HB_PLUGIN_KEY_RESTART) == 0) act = HenPluginAction_Restart;
+        else if (strcmp(option->key, HB_PLUGIN_KEY_STOP) == 0) act = HenPluginAction_Stop;
+        else if (strcmp(option->key, HB_PLUGIN_KEY_FORCE_STOP) == 0) act = HenPluginAction_ForceStop;
+        char target[HEN_PLUGIN_NAME_SIZE];
+        snprintf(target, sizeof(target), "%s", plugin->reg_name);
+        char msg[256];
+        bool ok = hbPluginManagerRunAction(target, act, msg, sizeof(msg));
+        refreshPluginSettings();
+        switch2SfxPlay(ok ? S2Sfx_Confirm : S2Sfx_Back);
+        if (msg[0])
+            menuCreateMsgBox(620, 240, msg);
+        return;
+    }
+    if (strcmp(option->key, HB_PLUGIN_KEY_BOOT_START) == 0) {
+        const bool next = (option->value == 0);
+        char err[160];
+        if (hbPluginManagerSetStartAtBoot(plugin->reg_name, next, err, sizeof(err))) {
+            option->value = next ? 1 : 0;
+            plugin->managed.start_at_boot = next;
+            switch2SfxPlay(S2Sfx_Confirm);
+        } else {
+            switch2SfxPlay(S2Sfx_Back);
+            menuCreateMsgBox(560, 240, err[0] ? err : "Failed to update manual.flag");
+        }
+        return;
+    }
+
     if (strcmp(plugin->reg_name, "nupvfs") == 0) {
         if (strcmp(option->key, HB_PLUGIN_KEY_COPY_SAVES) == 0) {
             if (delta <= 0) return;
@@ -9444,6 +9505,14 @@ static void changePluginSetting(int delta) {
 
 static const char *pluginOptionValue(const KaihenPluginSetting *option, char *buf,
                                      size_t buf_size) {
+    if (strcmp(option->key, HB_PLUGIN_KEY_START) == 0)
+        return "Start";
+    if (strcmp(option->key, HB_PLUGIN_KEY_RESTART) == 0)
+        return "Restart";
+    if (strcmp(option->key, HB_PLUGIN_KEY_STOP) == 0)
+        return "Stop";
+    if (strcmp(option->key, HB_PLUGIN_KEY_FORCE_STOP) == 0)
+        return "Force";
     if (strcmp(option->key, HB_PLUGIN_KEY_COPY_SAVES) == 0 ||
         strcmp(option->key, HB_PLUGIN_KEY_CLEAR_CACHE) == 0)
         return "Run";
@@ -9753,13 +9822,18 @@ static void drawSettingsView(void) {
         if (s_plugin_view == 0) {
             if (s_plugin_settings.count == 0) {
                 const char *msg = s_plugin_settings.hen_available
-                    ? "No plugin settings exposed."
+                    ? "No plugins found in /kaihen/plugins."
                     : "kaiHEN is not available.";
                 DrawText(interuiregular18, (uint32_t)(SETTINGS_LIST_X + 28.0f),
                          SETTINGS_LIST_Y + 24.0f, muted, msg);
             } else {
-                for (int i = 0; i < s_plugin_settings.count; i++) {
-                    float ry = SETTINGS_LIST_Y + (float)i * SETTINGS_ROW_H + y_off;
+                const int max_vis = 8;
+                int start = s_plugin_sel >= max_vis ? (s_plugin_sel - max_vis + 1) : 0;
+                int end = start + max_vis;
+                if (end > s_plugin_settings.count) end = s_plugin_settings.count;
+                for (int i = start; i < end; i++) {
+                    const HbPluginSettings *p = &s_plugin_settings.plugins[i];
+                    float ry = SETTINGS_LIST_Y + (float)(i - start) * SETTINGS_ROW_H + y_off;
                     float rcy = ry + SETTINGS_ROW_H * 0.5f;
                     bool focused = (i == s_plugin_sel);
                     const float label_x = SETTINGS_LIST_X + 28.0f;
@@ -9778,16 +9852,23 @@ static void drawSettingsView(void) {
                     DrawTextTruncate(interuiregular18, (uint32_t)label_x,
                                      (uint32_t)(rcy + fontBaselineOffset(interuiregular18)),
                                      focused ? txt : makeColorMuted(txt, dark ? 220 : 210),
-                                     s_plugin_settings.plugins[i].name, 560, "...");
-                    char countBuf[32];
-                    snprintf(countBuf, sizeof(countBuf), "%d options",
-                             s_plugin_settings.plugins[i].option_count);
+                                     p->name, 480, "...");
+                    const char *state_str = hbPluginManagerStateText(&p->managed);
+                    char statusBuf[64];
+                    if (p->ipc_option_count > 0 && !p->managed.changed) {
+                        snprintf(statusBuf, sizeof(statusBuf), "%s  (%d opts)",
+                                 state_str, p->ipc_option_count);
+                    } else if (!p->managed.start_at_boot && p->managed.on_sd) {
+                        snprintf(statusBuf, sizeof(statusBuf), "%s  (Manual)", state_str);
+                    } else {
+                        snprintf(statusBuf, sizeof(statusBuf), "%s", state_str);
+                    }
                     uint32_t vw = 0, vh = 0;
-                    GetTextDimensions(interuiregular18, countBuf, &vw, &vh);
+                    GetTextDimensions(interuiregular18, statusBuf, &vw, &vh);
                     DrawText(interuiregular18,
                              (uint32_t)(SETTINGS_LIST_X + SETTINGS_LIST_W - 26.0f - (float)vw),
                              (uint32_t)(rcy + fontBaselineOffset(interuiregular18)),
-                             focused ? accent : muted, countBuf);
+                             focused ? accent : muted, statusBuf);
                 }
             }
         } else if (s_plugin_view == 2) {
@@ -9862,9 +9943,7 @@ static void drawSettingsView(void) {
                 char valueBuf[32];
                 const char *value = pluginOptionValue(option, valueBuf, sizeof(valueBuf));
                 char valBuf[64];
-                if (strcmp(option->key, HB_PLUGIN_KEY_COPY_SAVES) == 0 ||
-                    strcmp(option->key, HB_PLUGIN_KEY_CLEAR_CACHE) == 0 ||
-                    strcmp(option->key, HB_PLUGIN_KEY_MANAGE_MODS) == 0)
+                if (isPluginActionKey(option->key))
                     snprintf(valBuf, sizeof(valBuf), focused ? "[A] %s" : "%s", value);
                 else if (focused)
                     snprintf(valBuf, sizeof(valBuf), "\u25C2  %s  \u25B8", value);
@@ -11024,8 +11103,10 @@ void switch2HandlePointer(int x, int y, bool left_click, bool right_click,
                     }
                 } else if (s_plugin_view == 0) {
                     const int row = (int)(((float)y - SETTINGS_LIST_Y) / SETTINGS_ROW_H);
-                    if (row >= 0 && row < s_plugin_settings.count) {
-                        s_plugin_sel = row;
+                    const int start = s_plugin_sel >= 8 ? (s_plugin_sel - 7) : 0;
+                    const int idx = start + row;
+                    if (row >= 0 && idx < s_plugin_settings.count) {
+                        s_plugin_sel = idx;
                         s_plugin_view = 1;
                         s_plugin_option_sel = 0;
                     }
@@ -11040,8 +11121,10 @@ void switch2HandlePointer(int x, int y, bool left_click, bool right_click,
                     }
                 } else if (s_plugin_sel < s_plugin_settings.count) {
                     const int row = (int)(((float)y - SETTINGS_LIST_Y) / SETTINGS_ROW_H);
-                    if (row >= 0 && row < s_plugin_settings.plugins[s_plugin_sel].option_count) {
-                        s_plugin_option_sel = row;
+                    const int start = s_plugin_option_sel >= 8 ? (s_plugin_option_sel - 7) : 0;
+                    const int idx = start + row;
+                    if (row >= 0 && idx < s_plugin_settings.plugins[s_plugin_sel].option_count) {
+                        s_plugin_option_sel = idx;
                         changePluginSetting(+1);
                     }
                 }
@@ -11238,8 +11321,9 @@ void switch2HandleTouch(menu_s *menu) {
             if (s_settings_tab == SETTINGS_TAB_PLUGINS &&
                 x1 >= (int)SETTINGS_LIST_X && x1 <= (int)(SETTINGS_LIST_X + SETTINGS_LIST_W)) {
                 if (s_plugin_view == 0) {
-                    for (int i = 0; i < s_plugin_settings.count; i++) {
-                        float ry = SETTINGS_LIST_Y + (float)i * SETTINGS_ROW_H;
+                    const int start = s_plugin_sel >= 8 ? (s_plugin_sel - 7) : 0;
+                    for (int i = start; i < s_plugin_settings.count && (i - start) < 8; i++) {
+                        float ry = SETTINGS_LIST_Y + (float)(i - start) * SETTINGS_ROW_H;
                         if (y1 >= (int)ry && y1 <= (int)(ry + SETTINGS_ROW_H)) {
                             s_plugin_sel = i;
                             s_plugin_view = 1;
@@ -11260,8 +11344,9 @@ void switch2HandleTouch(menu_s *menu) {
                     }
                 } else if (s_plugin_sel < s_plugin_settings.count) {
                     int option_count = s_plugin_settings.plugins[s_plugin_sel].option_count;
-                    for (int i = 0; i < option_count; i++) {
-                        float ry = SETTINGS_LIST_Y + (float)i * SETTINGS_ROW_H;
+                    const int start = s_plugin_option_sel >= 8 ? (s_plugin_option_sel - 7) : 0;
+                    for (int i = start; i < option_count && (i - start) < 8; i++) {
+                        float ry = SETTINGS_LIST_Y + (float)(i - start) * SETTINGS_ROW_H;
                         if (y1 >= (int)ry && y1 <= (int)(ry + SETTINGS_ROW_H)) {
                             s_plugin_option_sel = i;
                             changePluginSetting(+1);
