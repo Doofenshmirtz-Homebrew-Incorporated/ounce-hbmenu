@@ -9407,7 +9407,6 @@ static bool isPluginActionKey(const char *key) {
            strcmp(key, HB_PLUGIN_KEY_RESTART) == 0 ||
            strcmp(key, HB_PLUGIN_KEY_STOP) == 0 ||
            strcmp(key, HB_PLUGIN_KEY_FORCE_STOP) == 0 ||
-           strcmp(key, HB_PLUGIN_KEY_COPY_SAVES) == 0 ||
            strcmp(key, HB_PLUGIN_KEY_CLEAR_CACHE) == 0 ||
            strcmp(key, HB_PLUGIN_KEY_MANAGE_MODS) == 0;
 }
@@ -9455,14 +9454,6 @@ static void changePluginSetting(int delta) {
     }
 
     if (strcmp(plugin->reg_name, "nupvfs") == 0) {
-        if (strcmp(option->key, HB_PLUGIN_KEY_COPY_SAVES) == 0) {
-            if (delta <= 0) return;
-            char summary[320];
-            bool ok = hbCopyNandSavesToSd(summary, sizeof summary);
-            switch2SfxPlay(ok ? S2Sfx_Confirm : S2Sfx_Back);
-            menuCreateMsgBox(660, 280, summary);
-            return;
-        }
         if (strcmp(option->key, HB_PLUGIN_KEY_CLEAR_CACHE) == 0) {
             if (delta <= 0) return;
             char summary[256];
@@ -9512,9 +9503,8 @@ static const char *pluginOptionValue(const KaihenPluginSetting *option, char *bu
     if (strcmp(option->key, HB_PLUGIN_KEY_STOP) == 0)
         return "Stop";
     if (strcmp(option->key, HB_PLUGIN_KEY_FORCE_STOP) == 0)
-        return "Force";
-    if (strcmp(option->key, HB_PLUGIN_KEY_COPY_SAVES) == 0 ||
-        strcmp(option->key, HB_PLUGIN_KEY_CLEAR_CACHE) == 0)
+        return "Force Stop";
+    if (strcmp(option->key, HB_PLUGIN_KEY_CLEAR_CACHE) == 0)
         return "Run";
     if (strcmp(option->key, HB_PLUGIN_KEY_MANAGE_MODS) == 0)
         return "Open";
@@ -9853,15 +9843,24 @@ static void drawSettingsView(void) {
                                      (uint32_t)(rcy + fontBaselineOffset(interuiregular18)),
                                      focused ? txt : makeColorMuted(txt, dark ? 220 : 210),
                                      p->name, 480, "...");
-                    const char *state_str = hbPluginManagerStateText(&p->managed);
                     char statusBuf[64];
-                    if (p->ipc_option_count > 0 && !p->managed.changed) {
-                        snprintf(statusBuf, sizeof(statusBuf), "%s  (%d opts)",
-                                 state_str, p->ipc_option_count);
-                    } else if (!p->managed.start_at_boot && p->managed.on_sd) {
-                        snprintf(statusBuf, sizeof(statusBuf), "%s  (Manual)", state_str);
+                    if (p->managed.state == HenPluginState_Running) {
+                        if (p->managed.changed) {
+                            snprintf(statusBuf, sizeof(statusBuf), "Running - Update Ready");
+                        } else if (!p->managed.on_sd && !p->managed.ipc_only) {
+                            snprintf(statusBuf, sizeof(statusBuf), "Running - Not on SD");
+                        } else if (p->ipc_option_count > 0) {
+                            snprintf(statusBuf, sizeof(statusBuf), "Running - %d %s",
+                                     p->ipc_option_count,
+                                     p->ipc_option_count == 1 ? "Setting" : "Settings");
+                        } else if (!p->managed.start_at_boot && p->managed.on_sd) {
+                            snprintf(statusBuf, sizeof(statusBuf), "Running - Manual");
+                        } else {
+                            snprintf(statusBuf, sizeof(statusBuf), "Running");
+                        }
                     } else {
-                        snprintf(statusBuf, sizeof(statusBuf), "%s", state_str);
+                        snprintf(statusBuf, sizeof(statusBuf), "%s",
+                                 hbPluginManagerStateText(&p->managed));
                     }
                     uint32_t vw = 0, vh = 0;
                     GetTextDimensions(interuiregular18, statusBuf, &vw, &vh);
@@ -10520,7 +10519,7 @@ bool switch2MenuUpdate(u64 down) {
     }
 
     /* Confirmation / message box handling MUST run before Settings so dialogs
-     * opened from Settings (Copy Saves, Clear Cache, errors) consume A/B. */
+     * opened from Settings (Clear Cache, errors) consume A/B. */
     if (menuIsConfirmMsgBoxOpen()) {
         if (down & HidNpadButton_A) { switch2SfxPlay(S2Sfx_Confirm); menuHandleAButton(); }
         else if (down & HidNpadButton_B) { switch2SfxPlay(S2Sfx_Back); launchMenuBackTask(); }

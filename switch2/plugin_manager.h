@@ -17,6 +17,7 @@ typedef struct {
     bool changed;
     bool start_at_boot;
     bool ipc_only;
+    bool disabled_crash;
     u32  state; /* HenPluginState */
 } HbManagedPlugin;
 

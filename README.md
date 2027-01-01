@@ -62,5 +62,6 @@ Since C11 threads are used, building for the PC may fail if C11 threads are not 
 * Switch 2 HOME UI, Settings and tactile SFX: [ImDella](https://github.com/ImDella), from [Switch2-HBmenu-Home](https://github.com/ImDella/Switch2-HBmenu-Home).
 * Switch 2 port, toolchain and HEN: [ounce-hbmenu](https://github.com/ouncebrew/ounce-hbmenu), [ounce-devkit](https://github.com/ouncebrew/ounce-devkit) and [kaiHEN](https://github.com/HerXayah/okaihen).
 * Built-in profile avatar changer: [0400c3f00006e000](https://github.com/0400c3f00006e000), from [ounce-avatar-tool](https://github.com/0400c3f00006e000/ounce-avatar-tool).
+* Native kaiHEN hot-reload in Settings: based on [ouncebrew/kaihen-updater](https://github.com/ouncebrew/kaihen-updater) and [ouncebrew/kaihen](https://github.com/ouncebrew/kaihen) ([PR #65](https://github.com/ouncebrew/kaihen/pull/65)).
 * `libjpeg-turbo` is used for handling JPEG icons. This library doesn't support lossless JPEG (likewise for official sw which uses `libjpeg-turbo`).
 * `c11threads` is used for implement C11 Threads on Windows and macOS.

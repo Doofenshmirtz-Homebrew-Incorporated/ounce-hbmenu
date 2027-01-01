@@ -16,7 +16,6 @@
 #define HB_PLUGIN_KEY_STOP        "__plugin_stop"
 #define HB_PLUGIN_KEY_FORCE_STOP  "__plugin_force_stop"
 #define HB_PLUGIN_KEY_BOOT_START  "__plugin_boot_start"
-#define HB_PLUGIN_KEY_COPY_SAVES  "__copy_nand_saves"
 #define HB_PLUGIN_KEY_CLEAR_CACHE "__clear_romfs_cache"
 #define HB_PLUGIN_KEY_MANAGE_MODS "__manage_game_mods"
 #define HB_MOD_PACK_MAX 64
@@ -60,10 +59,6 @@ bool hbPluginSettingsSet(const HbPluginSettings* plugin, const char* key,
 /// Queries a single Bool option from a registered plugin (e.g. "nupvfs", "games").
 /// Falls back to /kaihen/<reg_name>.cfg if HEN is unavailable, else default_val.
 bool hbPluginGetBool(const char* reg_name, const char* key, bool default_val);
-
-/// Read-only copies matching console NAND saves to sdmc:/kaihen/saves/<tid>/.
-/// Never writes or commits to NAND. Returns true if enumeration succeeded.
-bool hbCopyNandSavesToSd(char* summary, size_t summary_size);
 
 /// Clears all cached RomFS metadata slots in nupvfs.nso (NupVfsCmd_ClearCache).
 bool hbClearRomfsCache(char* summary, size_t summary_size);

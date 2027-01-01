@@ -18,9 +18,27 @@
 #define ACTION_POLL_NS 50000000ull
 #define ACTION_TIMEOUT_NS 20000000000ull
 
-static bool fileExists(const char* path) {
+static bool getSdEntryType(const char* path, FsDirEntryType* out_type) {
+    if (strncmp(path, "sdmc:", 5) == 0) {
+        FsFileSystem* sd = fsdevGetDeviceFileSystem("sdmc");
+        if (sd && serviceIsActive(&sd->s)) {
+            char rel[FS_MAX_PATH];
+            snprintf(rel, sizeof(rel), "%s", path + 5);
+            if (R_SUCCEEDED(fsFsGetEntryType(sd, rel, out_type)))
+                return true;
+            return false;
+        }
+    }
     struct stat st;
-    return stat(path, &st) == 0 && S_ISREG(st.st_mode);
+    if (stat(path, &st) != 0)
+        return false;
+    *out_type = S_ISDIR(st.st_mode) ? FsDirEntryType_Dir : FsDirEntryType_File;
+    return true;
+}
+
+static bool fileExists(const char* path) {
+    FsDirEntryType type = FsDirEntryType_Dir;
+    return getSdEntryType(path, &type) && type == FsDirEntryType_File;
 }
 
 static void pluginFilePath(char* out, size_t cap, const char* name, const char* ext) {
@@ -93,8 +111,9 @@ static void addFound(HbManagedPlugin* list, int* count, int max_count,
     for (int i = 0; i < *count; i++) {
         if (strlen(list[i].name) == len && strncasecmp(list[i].name, name, len) == 0) {
             if (on_sd) {
+                if (!list[i].on_sd || !is_nro)
+                    list[i].is_nro = is_nro;
                 list[i].on_sd = true;
-                list[i].is_nro = is_nro;
             }
             return;
         }
@@ -134,10 +153,10 @@ int hbPluginManagerScan(Service* hen, HbManagedPlugin* out, int max_count) {
             const size_t len = strlen(name);
             char path[320];
             snprintf(path, sizeof(path), HB_PLUGIN_FOLDER "/%s", name);
-            struct stat st;
-            if (stat(path, &st) != 0)
+            FsDirEntryType entry_type = FsDirEntryType_File;
+            if (!getSdEntryType(path, &entry_type))
                 continue;
-            if (S_ISDIR(st.st_mode)) {
+            if (entry_type == FsDirEntryType_Dir) {
                 if (len > NAME_LENGTH)
                     continue;
                 char bin_path[320];
@@ -149,9 +168,20 @@ int hbPluginManagerScan(Service* hen, HbManagedPlugin* out, int max_count) {
                 pluginFilePath(bin_path, sizeof(bin_path), name, "nro");
                 if (fileExists(bin_path)) {
                     addFound(out, &count, max_count, name, len, true, true);
+                    continue;
+                }
+                pluginFilePath(bin_path, sizeof(bin_path), name, "nso.disabled");
+                if (fileExists(bin_path)) {
+                    addFound(out, &count, max_count, name, len, false, false);
+                    for (int k = 0; k < count; k++) {
+                        if (strlen(out[k].name) == len && strncasecmp(out[k].name, name, len) == 0)
+                            out[k].disabled_crash = true;
+                    }
                 }
             } else if (len > 4 && strcasecmp(name + len - 4, ".nso") == 0) {
                 addFound(out, &count, max_count, name, len - 4, true, false);
+            } else if (len > 4 && strcasecmp(name + len - 4, ".nro") == 0) {
+                addFound(out, &count, max_count, name, len - 4, true, true);
             }
         }
         closedir(dir);
@@ -194,14 +224,16 @@ const char* hbPluginManagerStateText(const HbManagedPlugin* plugin) {
     if (!plugin) return "Stopped";
     switch (plugin->state) {
     case HenPluginState_Running:
-        if (!plugin->on_sd && !plugin->ipc_only) return "Running (deleted)";
-        if (plugin->changed) return "Running (new file)";
+        if (plugin->changed) return "Running - Update Ready";
+        if (!plugin->on_sd && !plugin->ipc_only) return "Running - Not on SD";
         return "Running";
     case HenPluginState_Closing:
-        return "Closing";
+        return "Stopping...";
     case HenPluginState_Unknown:
-        return "Unknown";
+        return "Active - Reboot Needed";
     default:
+        if (plugin->disabled_crash) return "Disabled - Crashed";
+        if (!plugin->start_at_boot && plugin->on_sd) return "Stopped - Manual";
         return "Stopped";
     }
 }
